@@ -65,5 +65,4 @@ def get_learning_insights(user=Depends(get_current_user)) -> Dict[str, Any]:
         "agent_profiles": len(AgentProfiler.list_profiles()),
         "adaptive_routing": "ACTIVE",
         "self_reflection": "ACTIVE",
-        "consensus_engine": "ACTIVE",
     }

@@ -99,14 +99,3 @@ class ReflectionResult(BaseModel):
     recommended_strategy: str = "RESEARCH_DEBUG_CODE_REVIEW"
     avoidable_steps: List[str] = Field(default_factory=list)
     reflection_timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-
-class ConsensusResult(BaseModel):
-    task_id: str
-    decision: str
-    confidence: float = 0.95
-    agreement_score: float = 1.0
-    participating_agents: List[AgentType] = Field(default_factory=list)
-    dissenting_opinions: List[str] = Field(default_factory=list)
-    evidence: List[Dict[str, Any]] = Field(default_factory=list)
-    security_approved: bool = True

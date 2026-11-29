@@ -1,0 +1,14 @@
+# AgentOS — Optional Redis dependencies
+#
+# Install this file to enable Redis-backed distributed task queue,
+# distributed locking, and Redis-based rate limiting / event bus.
+#
+# Standard installation (SQLite queue, local mode):
+#   pip install -r requirements.txt
+#
+# Redis-enabled installation:
+#   pip install -r requirements.txt -r requirements-redis.txt
+#
+# Or via pyproject.toml extras:
+#   pip install -e ".[redis]"
+redis>=5.0.1

@@ -12,7 +12,6 @@ from backend.app.main import app
 from backend.app.memory.experience import ExperienceMemory
 from backend.app.models.experience import (
     AgentPerformanceProfile,
-    ConsensusResult,
     ExperienceRecord,
     FailureCategory,
     ReflectionResult,
@@ -20,7 +19,6 @@ from backend.app.models.experience import (
 )
 from backend.app.models.multi_agent import AgentResult, AgentStatus, AgentType, SubTask
 from backend.app.services.agent_router import AdaptiveAgentRouter
-from backend.app.services.consensus import ConsensusEngine
 from backend.app.services.failure_learning import FailureLearningService
 
 client = TestClient(app)
@@ -147,21 +145,7 @@ def test_self_reflection_engine():
     assert "RESEARCH_DEBUG_CODE_REVIEW" in res.recommended_strategy
 
 
-# ── 7. Multi-Agent Consensus Engine Tests ─────────────────────────────
-
-def test_consensus_engine():
-    results = [
-        AgentResult(subtask_id="s1", agent_type=AgentType.RESEARCH, status=AgentStatus.COMPLETED, summary="Found bug in add"),
-        AgentResult(subtask_id="s2", agent_type=AgentType.CODING, status=AgentStatus.COMPLETED, summary="Applied patch"),
-        AgentResult(subtask_id="s3", agent_type=AgentType.SECURITY, status=AgentStatus.COMPLETED, summary="All checks passed", evidence={"passed": True}),
-    ]
-    consensus = ConsensusEngine.evaluate_consensus("t-cons", results)
-    assert consensus.decision == "CONSENSUS_REACHED"
-    assert consensus.agreement_score >= 0.8
-    assert consensus.security_approved is True
-
-
-# ── 8. Phase 7 Learning REST API Tests ────────────────────────────────
+# ── 7. Phase 7 Learning REST API Tests ────────────────────────────────
 
 def test_learning_api_endpoints():
     ExperienceMemory.reset()

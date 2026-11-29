@@ -1,21 +1,30 @@
 """
 AgentOS Phase 16 — Central Redis Client Management.
 Provides connection pooling, health checks, and unified client access.
+
+The ``redis`` Python package is an optional dependency.  When it is not
+installed, importing this module is safe; only calls that actually attempt to
+connect to Redis will raise ``RedisUnavailableError``.
 """
 
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
-import redis
+from typing import TYPE_CHECKING, Any, Optional
 
 from backend.app.config.settings import settings
 
+if TYPE_CHECKING:
+    import redis as _redis_types  # noqa: F401 — type-checker only
+
 logger = logging.getLogger("agentos.redis")
 
-_redis_pool: Optional[redis.ConnectionPool] = None
-_redis_client: Optional[redis.Redis] = None
+# Module-level singletons — typed as Any so the redis package is not required
+# at import time.  When redis is installed these hold redis.ConnectionPool and
+# redis.Redis instances respectively.
+_redis_pool: Optional[Any] = None
+_redis_client: Optional[Any] = None
 
 
 class RedisUnavailableError(Exception):
@@ -23,10 +32,21 @@ class RedisUnavailableError(Exception):
     pass
 
 
-def get_redis_pool() -> redis.ConnectionPool:
-    """Obtain or initialize the shared thread-safe Redis connection pool."""
+def get_redis_pool() -> Any:
+    """Obtain or initialize the shared thread-safe Redis connection pool.
+
+    Raises RedisUnavailableError if the redis package is not installed.
+    """
     global _redis_pool
     if _redis_pool is None:
+        try:
+            import redis  # noqa: PLC0415 — intentional lazy import
+        except ImportError:
+            raise RedisUnavailableError(
+                "The 'redis' package is not installed. "
+                "Install it with: pip install 'agentos[redis]' "
+                "or: pip install -r requirements-redis.txt"
+            )
         _redis_pool = redis.ConnectionPool.from_url(
             settings.REDIS_URL,
             max_connections=settings.REDIS_MAX_CONNECTIONS,
@@ -37,10 +57,21 @@ def get_redis_pool() -> redis.ConnectionPool:
     return _redis_pool
 
 
-def get_redis_client() -> redis.Redis:
-    """Return a thread-safe Redis client instance backed by connection pool."""
+def get_redis_client() -> Any:
+    """Return a thread-safe Redis client instance backed by connection pool.
+
+    Raises RedisUnavailableError if the redis package is not installed.
+    """
     global _redis_client
     if _redis_client is None:
+        try:
+            import redis  # noqa: PLC0415 — intentional lazy import
+        except ImportError:
+            raise RedisUnavailableError(
+                "The 'redis' package is not installed. "
+                "Install it with: pip install 'agentos[redis]' "
+                "or: pip install -r requirements-redis.txt"
+            )
         pool = get_redis_pool()
         _redis_client = redis.Redis(connection_pool=pool)
     return _redis_client
@@ -52,7 +83,11 @@ _CHECK_INTERVAL: float = 5.0
 
 
 def is_redis_available() -> bool:
-    """Check if Redis is reachable via active ping with cached result."""
+    """Check if Redis is reachable via active ping with cached result.
+
+    Returns False (never raises) when the redis package is not installed or
+    when the Redis server is unreachable.
+    """
     global _last_redis_check, _redis_available_cached
     import time
     now = time.time()
