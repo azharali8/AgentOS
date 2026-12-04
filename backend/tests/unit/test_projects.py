@@ -150,3 +150,68 @@ def test_project_api_scopes_tasks_events_and_artifacts(projects):
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(previous)
+
+
+def test_create_project_v1_attaches_task_with_instruction(tmp_path, monkeypatch):
+    """Regression test: create_project_v1 resolves ProjectService.attach_task without NameError."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import threading
+    from backend.app.api.routes.v1 import CreateProjectRequestV1, create_project_v1
+    from backend.app.auth.service import AuthenticatedUser, UserRole
+
+    attach_calls = []
+    admitted = []
+    events = []
+    threads_started = []
+
+    class _DummyDB:
+        def get(self, model, key):
+            return SimpleNamespace(task_metadata={})
+
+    @contextmanager
+    def _dummy_db_session():
+        yield _DummyDB()
+
+    class _DummyThread:
+        def __init__(self, target=None, daemon=None, name=None):
+            self.target = target
+            self.name = name
+
+        def start(self):
+            threads_started.append(self.name)
+
+    monkeypatch.setattr("backend.app.api.routes.v1._require_idle_workspace", lambda: None)
+    monkeypatch.setattr(
+        "backend.app.services.project_creator.ProjectCreatorService.create_project",
+        lambda **kw: {"project_name": kw["name"], "path": str(tmp_path / kw["name"]), "git_initialized": True},
+    )
+    monkeypatch.setattr(
+        "backend.app.api.routes.v1.set_workspace_root",
+        lambda req, user: {"project": {"project_id": "proj-123"}},
+    )
+    monkeypatch.setattr(TaskService, "create_task", lambda request: SimpleNamespace(task_id="task-12345678"))
+    monkeypatch.setattr(ProjectService, "attach_task", lambda *args: attach_calls.append(args) or "conv-1")
+    monkeypatch.setattr("backend.app.services.local_model_settings.model_preference", lambda uid: "auto")
+    monkeypatch.setattr("backend.app.db.database.get_db_session", _dummy_db_session)
+    monkeypatch.setattr("backend.app.api.routes.v1.admit_workspace_task", lambda tid: admitted.append(tid))
+    monkeypatch.setattr(EventService, "record_event", lambda **kw: events.append(kw))
+    monkeypatch.setattr(threading, "Thread", _DummyThread)
+
+    user = AuthenticatedUser(user_id="dev-1", username="dev", role=UserRole.DEVELOPER)
+    req = CreateProjectRequestV1(
+        name="demo-app",
+        location=str(tmp_path),
+        instruction="Build a minimal API",
+        auto_start_task=True,
+    )
+
+    result = create_project_v1(req, user)
+
+    assert result["status"] == "ok"
+    assert result["project_name"] == "demo-app"
+    assert result["task_id"] == "task-12345678"
+    assert attach_calls == [("task-12345678", "proj-123", None, "dev-1", "Build a minimal API")]
+    assert admitted == ["task-12345678"]
+    assert len(events) == 1 and events[0]["event_type"] == "PROJECT_CREATED"
+    assert threads_started == ["proj-exec-task-123"]
