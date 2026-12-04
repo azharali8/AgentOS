@@ -1,7 +1,10 @@
-# Environment and Secrets (Never commit credentials)
+# ==============================================================================
+# Environment & Secrets (Never commit credentials)
+# ==============================================================================
 .env
 .env.*
 !.env.example
+!.env.sample
 *.pem
 *.key
 *.crt
@@ -9,7 +12,9 @@
 *.pfx
 secrets/
 
-# Python compiled files & runtime cache
+# ==============================================================================
+# Python & Virtual Environments
+# ==============================================================================
 __pycache__/
 *.py[cod]
 *$py.class
@@ -17,20 +22,24 @@ __pycache__/
 build/
 dist/
 wheels/
+pip-wheel-metadata/
 *.egg-info/
 .eggs/
-
-# Virtual Environments
+.Python
 .venv/
 venv/
 env/
 ENV/
-.Python
+.tox/
+.nox/
 
-# Testing, coverage, and linters
+# Testing, Coverage & Linters
 .pytest_cache/
 .coverage
 .coverage.*
+coverage.xml
+*.cover
+*.lcov
 htmlcov/
 .mypy_cache/
 .ruff_cache/
@@ -38,8 +47,29 @@ htmlcov/
 pytest_tmp/
 %TEMP%pytest-temp/
 
-# SQLite, Local Databases, and Backups
+# ==============================================================================
+# Node.js & Frontend (Next.js Control Center)
+# ==============================================================================
+frontend/node_modules/
+frontend/.next/
+frontend/.next-*/
+frontend/out/
+frontend/.turbo/
+frontend/coverage/
+frontend/.eslintcache
+frontend/*.tsbuildinfo
+frontend/.env.local
+frontend/.env.*.local
+frontend/npm-debug.log*
+frontend/yarn-debug.log*
+frontend/yarn-error.log*
+
+# ==============================================================================
+# Databases, Runtime State & Logs
+# ==============================================================================
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 *.test.db
@@ -53,30 +83,30 @@ data/artifacts/
 pre_restore_emergency_*.db
 agentos_backup_*.db
 agentos_backup_*.sha256
-
-# AgentOS Workspace & Runtime Artifacts
+dump.rdb
 /workspace/
 artifacts/
 tmp/
 .cache/
 *.tmp
-
-# Logs
 logs/
 *.log
 
-# Node & Next.js (Frontend)
-frontend/node_modules/
-frontend/.next/
-frontend/.next-*/
-frontend/out/
-frontend/.turbo/
-frontend/*.tsbuildinfo
-frontend/npm-debug.log*
-frontend/yarn-debug.log*
-frontend/yarn-error.log*
+# ==============================================================================
+# AI & Model Verification Cache
+# ==============================================================================
+# Account-specific, expiring Ollama model verification cache
+data/model-verification.json
 
-# IDE, Editor, and Tooling
+# ==============================================================================
+# Docker & Local Deployment Overrides
+# ==============================================================================
+.docker/
+docker-compose.override.yml
+
+# ==============================================================================
+# IDE, Editor & OS Metadata
+# ==============================================================================
 .vscode/
 .idea/
 *.swp
@@ -84,6 +114,4 @@ frontend/yarn-error.log*
 *~
 .DS_Store
 Thumbs.db
-
-# Account-specific, expiring model verification (contains local diagnostics).
-data/model-verification.json
+Desktop.ini
