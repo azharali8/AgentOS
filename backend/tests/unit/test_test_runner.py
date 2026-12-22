@@ -284,6 +284,38 @@ class TestNpmScriptValidation:
         kwargs = mock_run.call_args[1]
         assert kwargs.get("shell") is False
 
+    @patch("backend.app.tools.test_runner.subprocess.run")
+    def test_pytest_disables_bytecode_cache(self, mock_run, tmp_path, monkeypatch):
+        patch_workspace(monkeypatch, tmp_path)
+        mock_run.return_value = mock_subprocess_success()
+        runner = make_runner()
+        runner._root = tmp_path.resolve()
+        runner.execute(make_request(framework="pytest"))
+        assert mock_run.call_args[1]["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+
+    def test_pytest_same_second_same_size_edit_not_stale(self, tmp_path, monkeypatch):
+        import os
+        patch_workspace(monkeypatch, tmp_path)
+        calc = tmp_path / "calculator.py"
+        test = tmp_path / "test_calculator.py"
+        before = "def add(a: int, b: int) -> int:\n    return a - b\n"
+        after = "def add(a: int, b: int) -> int:\n    return a + b\n"
+        assert len(before) == len(after)
+        mtime = 1700000000
+        calc.write_text(before, encoding="utf-8")
+        os.utime(calc, (mtime, mtime))
+        test.write_text("from calculator import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+
+        runner = make_runner()
+        runner._root = tmp_path.resolve()
+        first = runner.execute(make_request(framework="pytest"))
+        assert first.data["exit_code"] == 1
+
+        calc.write_text(after, encoding="utf-8")
+        os.utime(calc, (mtime, mtime))
+        second = runner.execute(make_request(framework="pytest"))
+        assert second.data["exit_code"] == 0, second.data["stdout"]
+
     @patch(
         "backend.app.tools.test_runner.subprocess.run",
         side_effect=subprocess.TimeoutExpired(cmd="npm", timeout=60),

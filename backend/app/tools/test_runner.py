@@ -415,7 +415,10 @@ class TestRunnerTool(BaseTool):
         """Do not leak AgentOS configuration or service credentials to project tests."""
         import os
         server_keys = {key.upper() for key in type(settings).model_fields}
-        return {key: value for key, value in os.environ.items() if key.upper() not in server_keys}
+        env = {key: value for key, value in os.environ.items() if key.upper() not in server_keys}
+        # Avoid stale .pyc execution when a same-length patch and retest occur within the same second.
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        return env
 
 
 # Register on import
