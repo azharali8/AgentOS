@@ -294,7 +294,7 @@ class TestRunnerTool(BaseTool):
         import time
 
         # Build base command
-        cmd = [sys.executable, "-m", "pytest"]
+        cmd = [WorkspaceService.get_workspace_python(require_pytest=True), "-m", "pytest"]
 
         # Validate and add path argument
         path = args.get("path")

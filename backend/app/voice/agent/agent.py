@@ -485,14 +485,14 @@ class VoiceAgent:
     @staticmethod
     def _resolve_project_parent() -> Path:
         """Resolve a safe parent directory for new project creation."""
-        from backend.app.config.settings import PROJECT_ROOT
+        from backend.app.config.settings import PROJECT_ROOT, settings
         from backend.app.services.workspace_service import WorkspaceService
 
         agentos_root = Path(PROJECT_ROOT).resolve()
         current_root = WorkspaceService.get_workspace_root()
 
-        if current_root.resolve() == agentos_root / "workspace":
-            return current_root
         if current_root.exists() and current_root.is_dir() and not current_root.resolve().is_relative_to(agentos_root):
             return current_root.parent
-        return current_root
+        default_dir = Path(settings.DEFAULT_PROJECTS_DIR).expanduser().resolve()
+        default_dir.mkdir(parents=True, exist_ok=True)
+        return default_dir

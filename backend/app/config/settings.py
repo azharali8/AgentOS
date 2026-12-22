@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     OLLAMA_NUM_PREDICT: int = 4096
     OLLAMA_REASONING_EFFORT: str | None = None
     WORKSPACE_ROOT: str = str(PROJECT_ROOT / "workspace")
+    DEFAULT_PROJECTS_DIR: str = str(Path.home() / "AgentOSProjects")
     REQUIRE_APPROVAL_FOR_DANGEROUS_ACTIONS: bool = True
     MAX_RETRIES: int = 3
     TERMINAL_TIMEOUT: int = 30

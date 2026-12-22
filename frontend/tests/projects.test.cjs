@@ -16,7 +16,7 @@ test('Projects sidebar has recovery and empty states',()=>{
  const html=renderToStaticMarkup(React.createElement(ProjectsSidebar,{...props,busy:true,error:'Backend unavailable'}));
  assert.match(html,/role="alert"/);assert.match(html,/Retry/);assert.match(html,/disabled/);
 });
-test('release dashboard renders disabled Live without mounting the provider control',()=>{
+test('release dashboard hides Live option without mounting the provider control',()=>{
  const noop=()=>null;
  const {DashboardView}=load('../components/DashboardView.tsx',{
  '../hooks/useTaskEventStream':{useTaskEventStream:()=>({events:[],isConnected:false,error:null})},
@@ -25,6 +25,18 @@ test('release dashboard renders disabled Live without mounting the provider cont
  '../lib/composer':load('../lib/composer.ts'),
  });
  const html=renderToStaticMarkup(React.createElement(DashboardView,{client:{},preferences:{theme:'light'},tasks:[],agents:[],currentUser:{role:'DEVELOPER'},onRefresh(){}}));
- assert.match(html,/<button[^>]*disabled[^>]*aria-label="Live temporarily unavailable"/);
+ assert.doesNotMatch(html,/Live temporarily unavailable|Live · unavailable/);
  assert.doesNotMatch(html,/Start Live Voice/);assert.match(html,/aria-label="Voice Input"/);
+});
+test('parseCreateProjectPrompt extracts project names for create-project prompts only',()=>{
+ const {parseCreateProjectPrompt}=load('../lib/composer.ts');
+ const norm=v=>v===null?null:{name:v.name,instruction:v.instruction,autoStartTask:v.autoStartTask};
+ assert.deepEqual(norm(parseCreateProjectPrompt('Create a project named ChatbotAI')),{name:'ChatbotAI',instruction:'',autoStartTask:false});
+ assert.deepEqual(norm(parseCreateProjectPrompt('create project name billing_v2')),{name:'billing_v2',instruction:'',autoStartTask:false});
+ assert.deepEqual(norm(parseCreateProjectPrompt('Scaffold a new project called "my-app".')),{name:'my-app',instruction:'',autoStartTask:false});
+ assert.deepEqual(norm(parseCreateProjectPrompt('Create a project named todo-api and build a FastAPI health endpoint')),{name:'todo-api',instruction:'build a FastAPI health endpoint',autoStartTask:true});
+ assert.deepEqual(norm(parseCreateProjectPrompt('Create a project my-service to handle webhooks')),{name:'my-service',instruction:'to handle webhooks',autoStartTask:true});
+ assert.deepEqual(norm(parseCreateProjectPrompt('Create a new project with FastAPI')),{name:null,instruction:'Create a new project with FastAPI',autoStartTask:false});
+ assert.equal(parseCreateProjectPrompt('Create a FastAPI health endpoint in main.py'),null);
+ assert.equal(parseCreateProjectPrompt('Fix the failing pytest in auth'),null);
 });

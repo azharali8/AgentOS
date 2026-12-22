@@ -91,9 +91,14 @@ class TerminalTool(BaseTool):
 
         # 7. Security/Risk Manager execution with limits
         exec_cmd = list(parsed_command)
-        if cmd_base.lower() in ("python", "python3") and not shutil.which(cmd_base):
-            # Fallback to active python interpreter if alias not found directly in PATH
-            exec_cmd[0] = sys.executable
+        proc_env = os.environ.copy()
+        venv_dir = WorkspaceService.get_workspace_venv_dir()
+        if venv_dir is not None:
+            bin_dir = venv_dir / ("Scripts" if is_windows else "bin")
+            proc_env["VIRTUAL_ENV"] = str(venv_dir)
+            proc_env["PATH"] = f"{bin_dir}{os.pathsep}{proc_env.get('PATH', '')}"
+        if cmd_base.lower() in ("python", "python3"):
+            exec_cmd[0] = WorkspaceService.get_workspace_python()
 
         try:
             # shell=False is strictly required
@@ -101,6 +106,7 @@ class TerminalTool(BaseTool):
                 exec_cmd,
                 shell=False,
                 cwd=str(target_cwd),
+                env=proc_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True

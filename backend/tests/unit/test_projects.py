@@ -215,3 +215,65 @@ def test_create_project_v1_attaches_task_with_instruction(tmp_path, monkeypatch)
     assert admitted == ["task-12345678"]
     assert len(events) == 1 and events[0]["event_type"] == "PROJECT_CREATED"
     assert threads_started == ["proj-exec-task-123"]
+
+
+def test_create_project_v1_uses_default_projects_dir_when_location_omitted(tmp_path, monkeypatch):
+    """When location is omitted, create_project_v1 defaults to settings.DEFAULT_PROJECTS_DIR."""
+    from backend.app.api.routes.v1 import CreateProjectRequestV1, create_project_v1
+    from backend.app.auth.service import AuthenticatedUser, UserRole
+
+    default_dir = tmp_path / "AgentOSProjects"
+    created_calls = []
+
+    monkeypatch.setattr(settings, "DEFAULT_PROJECTS_DIR", str(default_dir))
+    monkeypatch.setattr("backend.app.api.routes.v1._require_idle_workspace", lambda: None)
+
+    def _fake_create_project(**kw):
+        created_calls.append(kw)
+        return {"project_name": kw["name"], "path": str(default_dir / kw["name"]), "git_initialized": True}
+
+    monkeypatch.setattr(
+        "backend.app.services.project_creator.ProjectCreatorService.create_project",
+        _fake_create_project,
+    )
+    monkeypatch.setattr(
+        "backend.app.api.routes.v1.set_workspace_root",
+        lambda req, user: {"project": {"project_id": "proj-default"}},
+    )
+
+    user = AuthenticatedUser(user_id="dev-1", username="dev", role=UserRole.DEVELOPER)
+    req = CreateProjectRequestV1(name="todo-api", instruction="", auto_start_task=False)
+
+    res = create_project_v1(req, user)
+    assert res["status"] == "ok"
+    assert res["task_id"] is None
+    assert default_dir.is_dir()
+    assert len(created_calls) == 1
+    assert created_calls[0]["location"] == str(default_dir.resolve())
+
+
+def test_project_creator_creates_and_resolves_venv(tmp_path, monkeypatch):
+    """ProjectCreatorService creates .venv and WorkspaceService resolves its Python."""
+    import os
+    from pathlib import Path
+    from backend.app.services.project_creator import ProjectCreatorService
+    from backend.app.services.workspace_service import WorkspaceService
+
+    meta = ProjectCreatorService.create_project(
+        name="ChatbotAI",
+        location=str(tmp_path),
+        instruction="",
+        initialize_git=False,
+        create_venv=True,
+    )
+    project_dir = Path(meta["path"])
+    assert meta["venv_created"] is True
+    assert Path(meta["venv_path"]).is_dir()
+
+    monkeypatch.setattr(settings, "WORKSPACE_ROOT", str(project_dir))
+    assert WorkspaceService.get_workspace_venv_dir() == (project_dir / ".venv").resolve()
+    py = Path(WorkspaceService.get_workspace_python())
+    assert py.is_file()
+    assert (project_dir / ".venv").resolve() in py.parents
+    if os.name == "nt":
+        assert py.name.lower() == "python.exe"

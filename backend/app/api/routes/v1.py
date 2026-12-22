@@ -418,7 +418,7 @@ def get_workspace_info(
 
 class CreateProjectRequestV1(BaseModel):
     name: str = Field(..., min_length=1, description="Project name")
-    location: str = Field(..., min_length=1, description="Parent directory where the project will be created")
+    location: str = Field(default="", description="Parent directory where the project will be created; defaults to DEFAULT_PROJECTS_DIR when omitted")
     instruction: Optional[str] = Field(default="", description="Natural-language project instruction")
     auto_start_task: bool = Field(default=True, description="Whether to automatically start an engineering task")
 
@@ -434,16 +434,23 @@ def create_project_v1(
     Optionally launches the Supervisor multi-agent engineering workflow to implement the instruction.
     """
     _require_idle_workspace()
+    from pathlib import Path
     from backend.app.services.project_creator import (
         ProjectCreatorService,
         ProjectCreationError,
         ProjectConflictError,
     )
 
+    location = req.location.strip()
+    if not location:
+        default_dir = Path(settings.DEFAULT_PROJECTS_DIR).expanduser().resolve()
+        default_dir.mkdir(parents=True, exist_ok=True)
+        location = str(default_dir)
+
     try:
         project_meta = ProjectCreatorService.create_project(
             name=req.name,
-            location=req.location,
+            location=location,
             instruction=req.instruction,
         )
     except ProjectConflictError as exc:
@@ -516,6 +523,8 @@ def create_project_v1(
         "project_name": project_meta["project_name"],
         "path": project_meta["path"],
         "git_initialized": project_meta.get("git_initialized", False),
+        "venv_created": project_meta.get("venv_created", False),
+        "venv_path": project_meta.get("venv_path"),
         "task_id": task_id,
     }
 

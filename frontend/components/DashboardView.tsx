@@ -43,6 +43,7 @@ import {ProjectsSidebar} from './ProjectsSidebar';
 import { WorkspaceSettings } from '../hooks/useWorkspaceSettings';
 import { useTaskEventStream } from '../hooks/useTaskEventStream';
 import { EngineeringStream } from './EngineeringStream';
+import { parseCreateProjectPrompt } from '../lib/composer';
 
 function RecordedEngineeringTurn(props: React.ComponentProps<typeof EngineeringStream>) {
   const [expanded, setExpanded] = useState(false);
@@ -450,13 +451,119 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     // A request to explain the recorded work is read-only, never a new coding task.
     if (isChangeSummaryRequest(textToSubmit)) {
       if (!activeTaskId) { setComposerError('Select a task before asking about its changes.'); return; }
-      setIsSubmitting(true); setComposerError('');
+      // Route explicit natural-language project creation prompts to create-project
+    const createProjectIntent = parseCreateProjectPrompt(textToSubmit);
+    if (createProjectIntent) {
+      if (!createProjectIntent.name) {
+        setComposerError('Include a project name, e.g. "Create a project named my-app with FastAPI".');
+        return;
+      }
+      setIsSubmitting(true);
+      setChangeExplanation(null);
+      setPendingInstruction(textToSubmit);
+      setComposerError('');
+      try {
+        const res = await client.createNewProject(
+          createProjectIntent.name,
+          '',
+          createProjectIntent.instruction,
+          createProjectIntent.autoStartTask
+        );
+        if (projectEpoch.current !== epoch) return;
+        setInputText('');
+        setAttachments([]);
+        setPreviousTurns([]);
+        setVoiceTurns([]);
+        setVoiceTranscripts({});
+        setTaskArtifacts([]);
+        setPendingApproval(null);
+        setSelectedFilePath(null);
+        setFileContent(null);
+        setShowFileDrawer(false);
+        setFileTree(null);
+        await loadProjects();
+        if (res?.task_id) {
+          setActiveTaskId(res.task_id);
+        } else {
+          setActiveTaskId(null);
+          setSubmittedTask(null);
+          const venvNote = res?.venv_created ? ' and activated virtual environment (.venv)' : '';
+          setChangeExplanation({
+            question: textToSubmit,
+            answer: `Project "${res?.project_name || createProjectIntent.name}" created and initialized at ${res?.path || 'your projects directory'}${venvNote}. Waiting for your next instruction.`,
+          });
+        }
+        onRefresh();
+        setShowScrollBottom(false);
+      } catch (err: any) {
+        setComposerError(err?.message || 'Could not create project. Check project name and workspace state.');
+      } finally {
+        setIsSubmitting(false);
+        setPendingInstruction('');
+      }
+      return;
+    }
+
+    setIsSubmitting(true); setComposerError('');
       try {
         const [record,events] = await Promise.all([client.getTask(activeTaskId),client.getTaskEvents(activeTaskId)]);
         setChangeExplanation({question:textToSubmit,answer:recordedChangeSummary(record,events)});
         setInputText('');
       } catch { setComposerError('Recorded task evidence is unavailable. No changes were made.'); }
       finally { setIsSubmitting(false); }
+      return;
+    }
+
+    // Route explicit natural-language project creation prompts to create-project
+    const createProjectIntent = parseCreateProjectPrompt(textToSubmit);
+    if (createProjectIntent) {
+      if (!createProjectIntent.name) {
+        setComposerError('Include a project name, e.g. "Create a project named my-app with FastAPI".');
+        return;
+      }
+      setIsSubmitting(true);
+      setChangeExplanation(null);
+      setPendingInstruction(textToSubmit);
+      setComposerError('');
+      try {
+        const res = await client.createNewProject(
+          createProjectIntent.name,
+          '',
+          createProjectIntent.instruction,
+          createProjectIntent.autoStartTask
+        );
+        if (projectEpoch.current !== epoch) return;
+        setInputText('');
+        setAttachments([]);
+        setPreviousTurns([]);
+        setVoiceTurns([]);
+        setVoiceTranscripts({});
+        setTaskArtifacts([]);
+        setPendingApproval(null);
+        setSelectedFilePath(null);
+        setFileContent(null);
+        setShowFileDrawer(false);
+        setFileTree(null);
+        await loadProjects();
+        if (res?.task_id) {
+          setActiveTaskId(res.task_id);
+        } else {
+          setActiveTaskId(null);
+          setSubmittedTask(null);
+          const venvNote = res?.venv_created ? ' and activated virtual environment (.venv)' : '';
+          setChangeExplanation({
+            question: textToSubmit,
+            answer: `Project "${res?.project_name || createProjectIntent.name}" created and initialized at ${res?.path || 'your projects directory'}${venvNote}. Waiting for your next instruction.`,
+          });
+        }
+        onRefresh();
+        setShowScrollBottom(false);
+      } catch (err: any) {
+        setComposerError(err?.message || 'Could not create project. Check project name and workspace state.');
+      } finally {
+        setIsSubmitting(false);
+        setPendingInstruction('');
+      }
       return;
     }
 
@@ -1023,11 +1130,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <Mic className="w-4 h-4" />
                 </button>
 
-                <button type="button" disabled aria-label="Live temporarily unavailable"
-                  title="Live Mode is temporarily unavailable" className="px-3 py-1.5 rounded-full border theme-border text-xs theme-text-muted opacity-60 cursor-not-allowed">
-                  Live · unavailable
-                </button>
-
                 {/* Circular Send Button */}
                 {isAttaching && (
                   <span className="flex items-center gap-1 text-[11px] theme-text-muted">
@@ -1281,8 +1383,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <div className="space-y-2 text-xs theme-text-muted leading-relaxed">
                 <p><strong className="theme-text-primary">Commands:</strong> Ask AgentOS to run tests, diagnose issues, prepare patches, or review repositories.</p>
                 <p><strong className="theme-text-primary">Voice Input:</strong> Click the microphone icon to dictate your instruction into the composer, edit it, and press Send.</p>
-                <p><strong className="theme-text-primary">Live Agent:</strong> Click Live to enter continuous hands-free voice conversation with the AgentOS Voice Agent.</p>
-                <p><strong className="theme-text-primary">Projects:</strong> Connect existing software directories via the Project dropdown above the command composer.</p>
+                <p><strong className="theme-text-primary">Projects:</strong> Connect existing software directories via the Project dropdown above the command composer, or prompt &ldquo;Create a project named my-app ...&rdquo;.</p>
               </div>
             )}
 

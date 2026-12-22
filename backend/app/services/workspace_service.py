@@ -10,6 +10,7 @@ Enforces:
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from backend.app.config.settings import settings
@@ -43,6 +44,31 @@ class WorkspaceService:
         if not configured_root.exists():
             configured_root.mkdir(parents=True, exist_ok=True)
         return configured_root
+
+    @classmethod
+    def get_workspace_venv_dir(cls, task_id: str | None = None) -> Path | None:
+        """Return the active workspace's .venv directory if present."""
+        root = cls.get_workspace_root(task_id=task_id)
+        venv_dir = root / ".venv"
+        if venv_dir.is_dir():
+            return venv_dir
+        return None
+
+    @classmethod
+    def get_workspace_python(cls, task_id: str | None = None, require_pytest: bool = False) -> str:
+        """Return the workspace .venv Python interpreter if available, else sys.executable."""
+        venv_dir = cls.get_workspace_venv_dir(task_id=task_id)
+        if venv_dir is not None:
+            is_win = os.name == "nt"
+            bin_dir = venv_dir / ("Scripts" if is_win else "bin")
+            py_exe = bin_dir / ("python.exe" if is_win else "python")
+            if py_exe.is_file():
+                if not require_pytest:
+                    return str(py_exe)
+                pytest_exe = bin_dir / ("pytest.exe" if is_win else "pytest")
+                if pytest_exe.is_file():
+                    return str(py_exe)
+        return sys.executable
 
     @staticmethod
     def validate_path(requested_path: str, allow_sensitive: bool = False, task_id: str | None = None) -> Path:

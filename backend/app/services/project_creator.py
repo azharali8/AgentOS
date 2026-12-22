@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -128,10 +129,11 @@ class ProjectCreatorService:
         location: str,
         instruction: Optional[str] = None,
         initialize_git: bool = True,
+        create_venv: bool = True,
     ) -> Dict[str, Any]:
         """
-        Creates the project directory, base files and Git metadata.  Workspace
-        activation is intentionally performed by the caller through the shared
+        Creates the project directory, base files, Git metadata, and virtual environment.
+        Workspace activation is intentionally performed by the caller through the shared
         transition service so creation cannot bypass admission and rollback.
         """
         parent_dir, target_dir = cls.validate_project_request(name, location)
@@ -179,10 +181,33 @@ class ProjectCreatorService:
             except Exception as exc:
                 logger.warning("Git initialization skipped or failed: %s", exc)
 
+        # 4. Create project virtual environment (.venv) if requested
+        venv_created = False
+        venv_dir = target_dir / ".venv"
+        if create_venv:
+            if venv_dir.exists():
+                venv_created = True
+            else:
+                try:
+                    import subprocess
+                    res = subprocess.run(
+                        [sys.executable, "-m", "venv", str(venv_dir)],
+                        cwd=str(target_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if res.returncode == 0 and venv_dir.is_dir():
+                        venv_created = True
+                except Exception as exc:
+                    logger.warning("Virtual environment creation skipped or failed: %s", exc)
+
         return {
             "status": "ok",
             "project_name": name,
             "path": str(target_dir),
             "git_initialized": git_initialized,
+            "venv_created": venv_created,
+            "venv_path": str(venv_dir) if venv_created else None,
             "created_files": ["README.md", ".gitignore"],
         }
