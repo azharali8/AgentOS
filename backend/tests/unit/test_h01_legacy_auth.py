@@ -299,26 +299,33 @@ class TestMultiAgentEndpointsAuth:
             app.dependency_overrides.clear()
             app.dependency_overrides.update(previous)
 
-    # 12. Authenticated user can reach the run endpoint (task may fail due to mock
-    #     LLM, but auth is accepted: 200 or 400/500, NOT 401/403).
-    def test_multi_agent_run_accepted_when_authenticated(self):
-        user = _make_user(f"u-runner-{uuid4().hex[:6]}", role=UserRole.USER)
+    # 12. Authenticated user without an active project receives 409;
+    #     with a valid active project, the run succeeds and returns an owned task.
+    def test_multi_agent_run_accepted_when_authenticated(self, two_users_with_tasks, monkeypatch):
+        ctx = two_users_with_tasks
         previous = dict(app.dependency_overrides)
         try:
-            client = _client_as(user)
+            # No active project -> 409
+            orphan = _make_user(f"u-runner-{uuid4().hex[:6]}", role=UserRole.USER)
+            orphan_client = _client_as(orphan)
+            resp_no_proj = orphan_client.post("/api/multi-agent/run", json={"instruction": "Do something", "sync": False})
+            assert resp_no_proj.status_code == 409, resp_no_proj.text
+
+            # Valid active project -> succeeds and task is owned by User A
+            monkeypatch.setattr(settings, "WORKSPACE_ROOT", ctx["project_a"]["workspace_path"])
+            user_a = _make_user(ctx["user_a_id"], role=UserRole.USER)
+            client = _client_as(user_a)
             resp = client.post("/api/multi-agent/run", json={"instruction": "Do something", "sync": False})
-            # Auth passed — task was created or returned whatever the mock LLM does.
-            # We accept any non-auth error code (not 401 / 403).
-            assert resp.status_code not in (401, 403), (
-                f"Expected auth to be accepted, got {resp.status_code}: {resp.text}"
-            )
+            assert resp.status_code == 200, resp.text
+            created_id = resp.json()["task_id"]
+            assert ProjectService.task_scope(created_id, ctx["user_a_id"])["project_id"] == ctx["project_a"]["project_id"]
         finally:
             app.dependency_overrides.clear()
             app.dependency_overrides.update(previous)
 
-    def _cross_user_multi_agent_check(self, ctx, endpoint_path: str, method: str = "get"):
+    def _cross_user_multi_agent_check(self, ctx, endpoint_path: str, method: str = "get", role: UserRole = UserRole.USER):
         """Helper: User A tries to access User B's task at the given multi-agent route."""
-        user_a = _make_user(ctx["user_a_id"])
+        user_a = _make_user(ctx["user_a_id"], role=role)
         previous = dict(app.dependency_overrides)
         try:
             client = _client_as(user_a)
@@ -353,13 +360,14 @@ class TestMultiAgentEndpointsAuth:
         ctx = two_users_with_tasks
         self._cross_user_multi_agent_check(ctx, f"/api/multi-agent/{ctx['task_b_id']}/report")
 
-    # 17. User A resolves approval on User B's task → 404
+    # 17. User A (even DEVELOPER) resolves approval on User B's task → 404
     def test_cross_user_multi_agent_resolve_blocked(self, two_users_with_tasks):
         ctx = two_users_with_tasks
         self._cross_user_multi_agent_check(
             ctx,
             f"/api/multi-agent/{ctx['task_b_id']}/resolve",
             method="post",
+            role=UserRole.DEVELOPER,
         )
 
     # Multi-agent task — unauthenticated state access is rejected

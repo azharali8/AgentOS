@@ -27,6 +27,7 @@ multi_agent_router = APIRouter(prefix="/multi-agent", tags=["multi-agent"])
 class MultiAgentRunRequest(BaseModel):
     instruction: str = Field(..., min_length=3, description="Multi-agent instruction")
     sync: bool = Field(default=False, description="Run synchronously")
+    project_id: Optional[str] = Field(default=None, description="Target project ID owned by the authenticated user")
 
 
 class ApprovalResolution(BaseModel):
@@ -138,8 +139,20 @@ def run_multi_agent_task(
     req: MultiAgentRunRequest,
     user: AuthenticatedUser = Depends(require_role(UserRole.USER)),
 ) -> TaskResult:
-    """Start a multi-agent task.  Requires at least USER role."""
-    return MultiAgentService.start_task(instruction=req.instruction, sync=req.sync)
+    """Start a multi-agent task bound to the caller's project. Requires at least USER role."""
+    target_project_id = req.project_id or ProjectService.list(user.user_id).get("active_project_id")
+    if not target_project_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Select or connect an active project before starting a multi-agent task.",
+        )
+    ProjectService.validate_submission(target_project_id, None, user.user_id)
+    return MultiAgentService.start_task(
+        instruction=req.instruction,
+        sync=req.sync,
+        project_id=target_project_id,
+        owner_id=user.user_id,
+    )
 
 
 @multi_agent_router.get("/{task_id}")
@@ -199,7 +212,7 @@ def get_task_report(
 def resolve_approval(
     task_id: str,
     res: Optional[ApprovalResolution] = None,
-    user: AuthenticatedUser = Depends(get_current_user),
+    user: AuthenticatedUser = Depends(require_role(UserRole.DEVELOPER)),
 ) -> TaskResult:
     _require_multi_agent_owner(task_id, user)
     approved = res.approved if res is not None else True

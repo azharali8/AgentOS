@@ -14,25 +14,44 @@ Provides APIs for:
 from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException
 
-from backend.app.auth.service import UserRole, get_current_user, require_role
+from backend.app.auth.service import AuthenticatedUser, UserRole, get_current_user, require_role
 from backend.app.evaluation.benchmark import BenchmarkSuite
 from backend.app.evaluation.metrics import MetricsCollector
+from backend.app.models.approval import ApprovalRequest
 from backend.app.security.approval import ApprovalManager
 from backend.app.services.llm_usage import LLMUsageService
+from backend.app.services.project_service import ProjectService
 
 dashboard_router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 system_router = APIRouter(prefix="/system", tags=["system"])
 
 
+def _filter_scoped_approvals(
+    approvals: List[ApprovalRequest],
+    user: AuthenticatedUser,
+) -> List[ApprovalRequest]:
+    """Return only approvals whose tasks belong to the authenticated user's scope."""
+    visible: List[ApprovalRequest] = []
+    for record in approvals:
+        try:
+            scope = ProjectService.task_scope(record.task_id, user.user_id)
+        except HTTPException:
+            continue
+        if not scope and user.role != UserRole.ADMIN:
+            continue
+        visible.append(record)
+    return visible
+
+
 @dashboard_router.get("/overview")
-def get_overview(user=Depends(get_current_user)) -> Dict[str, Any]:
+def get_overview(user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Summary overview of the system state, tasks, and resource usage."""
     metrics = MetricsCollector.get_metrics_snapshot()
     llm_summary = LLMUsageService.get_summary()
     return {
         "metrics": metrics,
         "llm_usage": llm_summary,
-        "approvals_pending": ApprovalManager.list_approvals(limit=10),
+        "approvals_pending": _filter_scoped_approvals(ApprovalManager.list_approvals(limit=10), user),
     }
 
 
@@ -43,9 +62,9 @@ def get_metrics(user=Depends(get_current_user)) -> Dict[str, Any]:
 
 
 @dashboard_router.get("/approvals")
-def get_dashboard_approvals(user=Depends(get_current_user)) -> List[Dict[str, Any]]:
-    """List pending and resolved approval requests."""
-    approvals = ApprovalManager.list_approvals(limit=50)
+def get_dashboard_approvals(user: AuthenticatedUser = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    """List pending and resolved approval requests within the caller's permitted scope."""
+    approvals = _filter_scoped_approvals(ApprovalManager.list_approvals(limit=50), user)
     return [a.model_dump() for a in approvals]
 
 

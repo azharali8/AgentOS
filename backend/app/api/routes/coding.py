@@ -3,18 +3,29 @@ AgentOS Phase 4 — REST API endpoints for the Autonomous Coding Workflow.
 """
 
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from backend.app.auth.service import AuthenticatedUser, UserRole, get_current_user, require_role
 from backend.app.models.task import TaskResult
+from backend.app.security.rate_limit import RateLimiter
 from backend.app.services.coding_service import CodingService
+from backend.app.services.project_service import ProjectService
 
 router = APIRouter(prefix="/coding", tags=["coding"])
+
+
+def _require_coding_task_owner(task_id: str, user: AuthenticatedUser) -> None:
+    """Enforce project/task ownership on legacy coding endpoints."""
+    scope = ProjectService.task_scope(task_id, user.user_id)
+    if not scope and user.role != UserRole.ADMIN:
+        raise HTTPException(status_code=404, detail="Coding task not found")
 
 
 class CodingTaskRequest(BaseModel):
     instruction: str = Field(..., min_length=3, description="Software engineering or debugging instruction.")
     sync: bool = Field(default=False, description="Run synchronously for testing/scripts.")
+    project_id: Optional[str] = Field(default=None, description="Target project ID owned by the authenticated user.")
 
 
 class CodingApprovalResolution(BaseModel):
@@ -22,14 +33,34 @@ class CodingApprovalResolution(BaseModel):
 
 
 @router.post("/run", response_model=TaskResult)
-def run_coding_task(req: CodingTaskRequest) -> TaskResult:
+def run_coding_task(
+    req: CodingTaskRequest,
+    user: AuthenticatedUser = Depends(require_role(UserRole.USER)),
+) -> TaskResult:
     """Start an autonomous software engineering and debugging task."""
-    return CodingService.start_coding_task(instruction=req.instruction, sync=req.sync)
+    RateLimiter.check_rate_limit(f"coding_run:{user.user_id}")
+    target_project_id = req.project_id or ProjectService.list(user.user_id).get("active_project_id")
+    if not target_project_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Select or connect an active project before starting a coding task.",
+        )
+    ProjectService.validate_submission(target_project_id, None, user.user_id)
+    return CodingService.start_coding_task(
+        instruction=req.instruction,
+        sync=req.sync,
+        project_id=target_project_id,
+        owner_id=user.user_id,
+    )
 
 
 @router.get("/{task_id}")
-def get_coding_status(task_id: str) -> Dict[str, Any]:
+def get_coding_status(
+    task_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> Dict[str, Any]:
     """Get current status and phase of a coding workflow task."""
+    _require_coding_task_owner(task_id, user)
     state = CodingService.get_coding_state(task_id)
     if not state:
         raise HTTPException(status_code=404, detail="Coding task not found")
@@ -44,8 +75,12 @@ def get_coding_status(task_id: str) -> Dict[str, Any]:
 
 
 @router.get("/{task_id}/diagnosis")
-def get_coding_diagnosis(task_id: str) -> Dict[str, Any]:
+def get_coding_diagnosis(
+    task_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> Dict[str, Any]:
     """Get the root-cause diagnosis formulated by the DebuggerAgent."""
+    _require_coding_task_owner(task_id, user)
     diag = CodingService.get_diagnosis(task_id)
     if not diag:
         raise HTTPException(status_code=404, detail="Diagnosis not available for this task")
@@ -53,8 +88,12 @@ def get_coding_diagnosis(task_id: str) -> Dict[str, Any]:
 
 
 @router.get("/{task_id}/report")
-def get_coding_report(task_id: str) -> Dict[str, Any]:
+def get_coding_report(
+    task_id: str,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> Dict[str, Any]:
     """Get the final engineering report for a completed coding task."""
+    _require_coding_task_owner(task_id, user)
     report = CodingService.get_final_report(task_id)
     if not report:
         raise HTTPException(status_code=404, detail="Report not available for this task")
@@ -62,6 +101,11 @@ def get_coding_report(task_id: str) -> Dict[str, Any]:
 
 
 @router.post("/{task_id}/resolve", response_model=TaskResult)
-def resolve_coding_approval(task_id: str, resolution: CodingApprovalResolution) -> TaskResult:
+def resolve_coding_approval(
+    task_id: str,
+    resolution: CodingApprovalResolution,
+    user: AuthenticatedUser = Depends(require_role(UserRole.DEVELOPER)),
+) -> TaskResult:
     """Resolve human approval and resume the autonomous coding workflow."""
+    _require_coding_task_owner(task_id, user)
     return CodingService.resume_approval(task_id=task_id, approved=resolution.approved)

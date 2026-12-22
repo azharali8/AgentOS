@@ -34,14 +34,31 @@ class CodingService:
     """Entry point for starting and resuming autonomous software engineering workflows."""
 
     @staticmethod
-    def start_coding_task(instruction: str, idempotency_key: Optional[str] = None, sync: bool = False) -> TaskResult:
-        """Create a coding task and launch the coding StateGraph."""
+    def start_coding_task(
+        instruction: str,
+        idempotency_key: Optional[str] = None,
+        sync: bool = False,
+        project_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
+    ) -> TaskResult:
+        """Create a coding task, attach project ownership if provided, and launch the coding StateGraph."""
+        if (project_id is None) != (owner_id is None):
+            raise ValueError("Both project_id and owner_id must be provided together.")
+
         task_req = TaskRequest(instruction=instruction)
         task = TaskService.create_task(task_req, idempotency_key=idempotency_key)
         task_id = task.task_id
 
         if task.status not in (TaskStatus.PENDING, TaskStatus.PLANNING):
             return task
+
+        if project_id is not None and owner_id is not None:
+            from backend.app.services.project_service import ProjectService
+            try:
+                ProjectService.attach_task(task_id, project_id, None, owner_id, instruction)
+            except Exception as exc:
+                TaskService.set_error(task_id, f"Failed to attach task to project: {exc}")
+                raise
 
         TaskService.update_task_status(task_id, TaskStatus.PLANNING)
 

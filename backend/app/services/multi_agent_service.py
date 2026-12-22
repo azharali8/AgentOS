@@ -32,13 +32,60 @@ class MultiAgentService:
     """Entry point for multi-agent task execution and resumption."""
 
     @staticmethod
-    def start_task(instruction: str, idempotency_key: Optional[str] = None, sync: bool = False, task_id: Optional[str] = None) -> TaskResult:
-        """Create task and invoke multi-agent StateGraph."""
+    def start_task(
+        instruction: str,
+        idempotency_key: Optional[str] = None,
+        sync: bool = False,
+        task_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
+    ) -> TaskResult:
+        """Create task, attach project ownership if provided, and invoke multi-agent StateGraph."""
+        if (project_id is None) != (owner_id is None):
+            raise ValueError("Both project_id and owner_id must be provided together.")
+
         task_req = TaskRequest(instruction=instruction)
-        task = TaskService.get_task(task_id) if task_id else TaskService.create_task(task_req, idempotency_key=idempotency_key)
+        existed_before = False
+        if task_id:
+            task = TaskService.get_task(task_id)
+            existed_before = task is not None
+        else:
+            if idempotency_key:
+                from backend.app.db.database import get_db_session
+                from backend.app.db.models import TaskModel
+                with get_db_session() as db:
+                    existing_rows = db.query(TaskModel).filter(TaskModel.task_metadata.is_not(None)).all()
+                    existed_before = any(
+                        (r.task_metadata or {}).get("idempotency_key") == idempotency_key
+                        for r in existing_rows
+                    )
+            task = TaskService.create_task(task_req, idempotency_key=idempotency_key)
         if task is None or task.user_request != instruction:
             raise ValueError("Execution must reference the existing task's instruction")
         task_id = task.task_id
+
+        if project_id is not None and owner_id is not None:
+            from backend.app.services.project_service import ProjectService
+            existing_scope = ProjectService.task_scope(task_id)
+            if existing_scope:
+                # Fail closed if the existing task belongs to a different owner or project.
+                owned_scope = ProjectService.task_scope(task_id, owner_id)
+                if owned_scope.get("project_id") != project_id:
+                    raise ValueError("Task is already attached to a different project.")
+            else:
+                if existed_before:
+                    raise ValueError("Cannot attach an existing unscoped task to a project.")
+                try:
+                    ProjectService.attach_task(task_id, project_id, None, owner_id, instruction)
+                except Exception as exc:
+                    if not existed_before:
+                        TaskService.set_error(task_id, f"Failed to attach task to project: {exc}")
+                    raise
+                persisted_scope = ProjectService.task_scope(task_id, owner_id)
+                if persisted_scope.get("project_id") != project_id:
+                    if not existed_before:
+                        TaskService.set_error(task_id, "Task ownership verification failed after attachment.")
+                    raise RuntimeError("Task ownership verification failed after attachment.")
 
         if task.status not in (TaskStatus.PENDING, TaskStatus.PLANNING):
             return task
