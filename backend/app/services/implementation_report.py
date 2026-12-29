@@ -13,8 +13,14 @@ from backend.app.observability.redaction import redact_secrets
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 
 
-def build_implementation_report(task_id, owner_id):
-    scope = ProjectService.task_scope(task_id, owner_id)
+def build_implementation_report(task_id, owner_id, *, user=None):
+    if user is not None:
+        from backend.app.services.task_access_service import TaskAccessService
+        scope = TaskAccessService.require_task_access(task_id, user)
+    else:
+        scope = ProjectService.task_scope(task_id, owner_id)
+        if not scope:
+            raise HTTPException(404, "Task not found")
     with get_db_session() as db:
         task = db.get(TaskModel, task_id)
         if task is None:

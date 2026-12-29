@@ -30,13 +30,21 @@ class TaskService:
         )
 
     @classmethod
-    def create_task(cls, request: TaskRequest, idempotency_key: Optional[str] = None) -> TaskResult:
+    def create_task_with_status(
+        cls,
+        request: TaskRequest,
+        idempotency_key: Optional[str] = None,
+    ) -> tuple[TaskResult, bool]:
+        """Create a task or return an existing idempotent match.
+
+        Returns ``(task_result, created)`` where ``created`` is ``True`` only
+        when this invocation inserted the new ``TaskModel`` row.
+        """
         task_id = str(uuid.uuid4())
-        
-        # If we need idempotency handling, we'd do it here, but let's implement basic for now.
+
         with get_db_session() as session:
             repo = TaskRepository(session)
-            
+
             # Idempotency handling using metadata
             if idempotency_key:
                 all_tasks = session.query(TaskModel).filter(TaskModel.task_metadata.is_not(None)).all()
@@ -47,7 +55,7 @@ class TaskService:
                 if existing:
                     if existing.user_request != request.instruction:
                         raise ValueError("Idempotency key mismatch with different request")
-                    return cls._to_result(existing)
+                    return cls._to_result(existing), False
 
             task_model = TaskModel(
                 task_id=task_id,
@@ -57,7 +65,12 @@ class TaskService:
                 task_metadata={"idempotency_key": idempotency_key} if idempotency_key else {}
             )
             created = repo.create(task_model)
-            return cls._to_result(created)
+            return cls._to_result(created), True
+
+    @classmethod
+    def create_task(cls, request: TaskRequest, idempotency_key: Optional[str] = None) -> TaskResult:
+        task, _ = cls.create_task_with_status(request, idempotency_key=idempotency_key)
+        return task
 
     @classmethod
     def get_task(cls, task_id: str) -> Optional[TaskResult]:

@@ -14,6 +14,7 @@ from backend.app.models.multi_agent import AgentType
 from backend.app.models.task import TaskStatus
 from backend.app.security.rate_limit import RateLimiter
 from backend.app.services.event_service import EventService
+from backend.app.services.task_access_service import TaskAccessService
 from backend.app.services.task_service import TaskService
 from backend.app.services.workspace_transition import (
     admit_workspace_task,
@@ -142,13 +143,9 @@ def list_tasks(
     offset: int = Query(0, ge=0),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
-    """List tasks filtered with ownership isolation."""
+    """List tasks filtered with relational ownership isolation."""
     tasks = TaskService.list_tasks(limit=limit, offset=offset)
-    user_tasks = [
-        t for t in tasks 
-        if (t.metadata or {}).get("project_owner", user.user_id) == user.user_id
-        and (user.role == UserRole.ADMIN or getattr(t, "user_id", None) in (None, user.user_id))
-    ]
+    user_tasks = TaskAccessService.filter_visible_tasks(tasks, user)
     return [
         TaskResponseV1(
             task_id=t.task_id,
@@ -167,15 +164,11 @@ def list_tasks(
 @tasks_v1.get("/{task_id}", response_model=TaskResponseV1)
 def get_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user)):
     """Get single task details with ownership authorization check."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-    
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
-        
+
     return TaskResponseV1(
         task_id=task.task_id,
         status=task.status.value if hasattr(task.status, "value") else str(task.status),
@@ -192,14 +185,10 @@ def get_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user)):
 @tasks_v1.get("/{task_id}/status")
 def get_task_status(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Retrieve simplified task execution lifecycle status."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-    
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
 
     status_str = task.status.value if hasattr(task.status, "value") else str(task.status)
     return {
@@ -216,14 +205,10 @@ def get_task_status(task_id: str, user: AuthenticatedUser = Depends(get_current_
 @tasks_v1.get("/{task_id}/result")
 def get_task_result(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Get final structured result summary of a task."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
 
     status_str = task.status.value if hasattr(task.status, "value") else str(task.status)
     return {
@@ -243,14 +228,10 @@ def get_task_events(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
     """Get chronological append-only events for a task."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
 
     return EventService.list_events(task_id=task_id, limit=limit, offset=offset)
 
@@ -258,20 +239,16 @@ def get_task_events(
 @tasks_v1.get("/{task_id}/implementation-report")
 def get_implementation_report(task_id: str, user: AuthenticatedUser = Depends(get_current_user)):
     from backend.app.services.implementation_report import build_implementation_report
-    return build_implementation_report(task_id, user.user_id)
+    return build_implementation_report(task_id, user.user_id, user=user)
 
 
 @tasks_v1.post("/{task_id}/cancel")
 def cancel_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Execute two-phase task cancellation with ownership verification."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
 
     from backend.app.services.task_runtime import TaskRuntime
     success = TaskRuntime.cancel_task(task_id, user_id=user.user_id)
@@ -284,14 +261,10 @@ def cancel_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user
 @tasks_v1.post("/{task_id}/pause")
 def pause_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Gracefully pause an executing task."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
 
     from backend.app.services.task_runtime import TaskRuntime
     success = TaskRuntime.pause_task(task_id, user_id=user.user_id)
@@ -306,8 +279,7 @@ def resume_task_model(task_id: str, user: AuthenticatedUser = Depends(require_ro
     from backend.app.services.multi_agent_service import MultiAgentService
     from backend.app.services.local_model_settings import model_preference, local_models
     from backend.app.services.cloud_model_pool import AUTO
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(404, 'Task not found')
@@ -327,14 +299,13 @@ def resume_task_model(task_id: str, user: AuthenticatedUser = Depends(require_ro
 @tasks_v1.post("/{task_id}/resume")
 def resume_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Resume a paused or interrupted task from durable checkpoint."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
-        
-    if user.role != UserRole.ADMIN and getattr(task, "user_id", None) not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="Unauthorized access to private task")
+
+    if task.status == TaskStatus.WAITING_APPROVAL and user.role not in (UserRole.DEVELOPER, UserRole.ADMIN):
+        raise HTTPException(status_code=403, detail="Forbidden: requires developer role or higher")
 
     if task.status == TaskStatus.PAUSED:
         from backend.app.services.multi_agent_service import get_multi_agent_graph
@@ -353,8 +324,7 @@ def resume_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user
 @tasks_v1.get("/{task_id}/artifacts")
 def get_task_artifacts(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> List[Dict[str, Any]]:
     """List immutable artifacts generated for a task with read-time integrity checks."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
@@ -367,8 +337,7 @@ def get_task_artifacts(task_id: str, user: AuthenticatedUser = Depends(get_curre
 @tasks_v1.get("/{task_id}/context")
 def get_task_context(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Inspect bounded context bundle and explanation assembled for this task."""
-    from backend.app.services.project_service import ProjectService
-    ProjectService.task_scope(task_id, user.user_id)
+    TaskAccessService.require_task_access(task_id, user)
     task = TaskService.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
@@ -386,6 +355,7 @@ def get_task_context(task_id: str, user: AuthenticatedUser = Depends(get_current
 @tasks_v1.get("/{task_id}/trace")
 def get_task_trace(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> Dict[str, Any]:
     """Retrieve full hierarchical execution trace for developer telemetry."""
+    TaskAccessService.require_task_access(task_id, user)
     from backend.app.services.trace_service import TraceService
     trace = TraceService.build_trace(task_id)
     if not trace:
@@ -399,6 +369,7 @@ def get_task_worker_v1(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get current distributed worker lease and fencing token for a task."""
+    TaskAccessService.require_task_access(task_id, user)
     from backend.app.services.task_lease import TaskLeaseService
     from backend.app.services.task_queue import TaskQueue
 

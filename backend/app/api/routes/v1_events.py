@@ -48,9 +48,9 @@ async def stream_task_events_ws(
             return
 
     if settings.AUTH_ENABLED:
-        from backend.app.services.project_service import ProjectService
+        from backend.app.services.task_access_service import TaskAccessService
         try:
-            ProjectService.task_scope(task_id, user.user_id)
+            TaskAccessService.require_task_access(task_id, user)
         except HTTPException:
             await websocket.close(code=1008, reason="Task not found")
             return

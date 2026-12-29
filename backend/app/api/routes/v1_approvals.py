@@ -12,6 +12,7 @@ from backend.app.models.approval import ApprovalRequest, ApprovalStatus
 from backend.app.security.approval import ApprovalManager
 from backend.app.services.event_service import EventService
 from backend.app.services.multi_agent_service import MultiAgentService
+from backend.app.services.task_access_service import TaskAccessService
 
 approvals_v1 = APIRouter(prefix="/approvals", tags=["v1-approvals"])
 
@@ -29,27 +30,13 @@ def list_approvals_v1(
 ):
     """List pending and resolved approvals with pagination."""
     records = ApprovalManager.list_approvals(limit=limit, offset=offset)
-    from backend.app.services.project_service import ProjectService
-    visible = []
-    for record in records:
-        try:
-            ProjectService.task_scope(record.task_id, user.user_id)
-            visible.append(record)
-        except HTTPException:
-            continue
-    return visible
+    return TaskAccessService.filter_visible_approvals(records, user)
 
 
 @approvals_v1.get("/{approval_id}", response_model=ApprovalRequest)
 def get_approval_v1(approval_id: str, user: AuthenticatedUser = Depends(get_current_user)):
     """Get details of an approval request."""
-    record = ApprovalManager.get_approval(approval_id)
-    if record:
-        from backend.app.services.project_service import ProjectService
-        ProjectService.task_scope(record.task_id, user.user_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found")
-    return record
+    return TaskAccessService.require_approval_access(approval_id, user)
 
 
 @approvals_v1.post("/{approval_id}/resolve")
@@ -62,12 +49,7 @@ def resolve_approval_v1(
     Authoritatively resolve a pending human approval and resume the LangGraph execution.
     Requires DEVELOPER or ADMIN role.
     """
-    record = ApprovalManager.get_approval(approval_id)
-    if record:
-        from backend.app.services.project_service import ProjectService
-        ProjectService.task_scope(record.task_id, user.user_id)
-    if not record:
-        raise HTTPException(status_code=404, detail=f"Approval '{approval_id}' not found")
+    record = TaskAccessService.require_approval_access(approval_id, user)
 
     if record.status != ApprovalStatus.PENDING:
         raise HTTPException(

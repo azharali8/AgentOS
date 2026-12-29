@@ -46,19 +46,36 @@ class CodingService:
             raise ValueError("Both project_id and owner_id must be provided together.")
 
         task_req = TaskRequest(instruction=instruction)
-        task = TaskService.create_task(task_req, idempotency_key=idempotency_key)
+        task, created = TaskService.create_task_with_status(task_req, idempotency_key=idempotency_key)
         task_id = task.task_id
-
-        if task.status not in (TaskStatus.PENDING, TaskStatus.PLANNING):
-            return task
 
         if project_id is not None and owner_id is not None:
             from backend.app.services.project_service import ProjectService
-            try:
-                ProjectService.attach_task(task_id, project_id, None, owner_id, instruction)
-            except Exception as exc:
-                TaskService.set_error(task_id, f"Failed to attach task to project: {exc}")
-                raise
+            existing_scope = ProjectService.task_scope(task_id)
+            if existing_scope:
+                # Fail closed if the existing task belongs to a different owner or project.
+                from fastapi import HTTPException
+                try:
+                    owned_scope = ProjectService.task_scope(task_id, owner_id)
+                except HTTPException as exc:
+                    raise ValueError("Task is already attached to a different owner or project.") from exc
+                if owned_scope.get("project_id") != project_id:
+                    raise ValueError("Task is already attached to a different project.")
+            else:
+                if not created:
+                    raise ValueError("Cannot attach an existing unscoped task to a project.")
+                try:
+                    ProjectService.attach_task(task_id, project_id, None, owner_id, instruction)
+                except Exception as exc:
+                    TaskService.set_error(task_id, f"Failed to attach task to project: {exc}")
+                    raise
+                persisted_scope = ProjectService.task_scope(task_id, owner_id)
+                if persisted_scope.get("project_id") != project_id:
+                    TaskService.set_error(task_id, "Task ownership verification failed after attachment.")
+                    raise RuntimeError("Task ownership verification failed after attachment.")
+
+        if task.status not in (TaskStatus.PENDING, TaskStatus.PLANNING):
+            return task
 
         TaskService.update_task_status(task_id, TaskStatus.PLANNING)
 

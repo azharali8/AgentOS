@@ -11,15 +11,9 @@ from backend.app.models.task import TaskResult
 from backend.app.security.rate_limit import RateLimiter
 from backend.app.services.coding_service import CodingService
 from backend.app.services.project_service import ProjectService
+from backend.app.services.task_access_service import TaskAccessService
 
 router = APIRouter(prefix="/coding", tags=["coding"])
-
-
-def _require_coding_task_owner(task_id: str, user: AuthenticatedUser) -> None:
-    """Enforce project/task ownership on legacy coding endpoints."""
-    scope = ProjectService.task_scope(task_id, user.user_id)
-    if not scope and user.role != UserRole.ADMIN:
-        raise HTTPException(status_code=404, detail="Coding task not found")
 
 
 class CodingTaskRequest(BaseModel):
@@ -60,7 +54,7 @@ def get_coding_status(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get current status and phase of a coding workflow task."""
-    _require_coding_task_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     state = CodingService.get_coding_state(task_id)
     if not state:
         raise HTTPException(status_code=404, detail="Coding task not found")
@@ -80,7 +74,7 @@ def get_coding_diagnosis(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get the root-cause diagnosis formulated by the DebuggerAgent."""
-    _require_coding_task_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     diag = CodingService.get_diagnosis(task_id)
     if not diag:
         raise HTTPException(status_code=404, detail="Diagnosis not available for this task")
@@ -93,7 +87,7 @@ def get_coding_report(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get the final engineering report for a completed coding task."""
-    _require_coding_task_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     report = CodingService.get_final_report(task_id)
     if not report:
         raise HTTPException(status_code=404, detail="Report not available for this task")
@@ -107,5 +101,5 @@ def resolve_coding_approval(
     user: AuthenticatedUser = Depends(require_role(UserRole.DEVELOPER)),
 ) -> TaskResult:
     """Resolve human approval and resume the autonomous coding workflow."""
-    _require_coding_task_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     return CodingService.resume_approval(task_id=task_id, approved=resolution.approved)

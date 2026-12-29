@@ -19,8 +19,8 @@ def get_artifact(artifact_id: str, user: AuthenticatedUser = Depends(get_current
         art = ArtifactService.get(artifact_id)
         if not art:
             raise HTTPException(status_code=404, detail=f"Artifact '{artifact_id}' not found")
-        from backend.app.services.project_service import ProjectService
-        ProjectService.task_scope(art.task_id, user.user_id)
+        from backend.app.services.task_access_service import TaskAccessService
+        TaskAccessService.require_task_access(art.task_id, user)
         return art.model_dump()
     except ArtifactIntegrityError as exc:
         raise HTTPException(status_code=409, detail=str(exc))

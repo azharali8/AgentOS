@@ -3,7 +3,7 @@ AgentOS Phase 5 — Multi-Agent REST API Endpoints.
 
 Authorization note: all multi-agent endpoints that expose task-level data or
 mutate task state require an authenticated user and enforce ownership via
-ProjectService.task_scope().  The agent-registry read endpoints (list, get,
+TaskAccessService.require_task_access().  The agent-registry read endpoints (list, get,
 capabilities, metrics) expose only static configuration and do not require
 ownership checks.
 """
@@ -19,6 +19,7 @@ from backend.app.agents.registry import AgentRegistry
 from backend.app.services.agent_message_bus import AgentMessageBus
 from backend.app.services.multi_agent_service import MultiAgentService
 from backend.app.services.project_service import ProjectService
+from backend.app.services.task_access_service import TaskAccessService
 
 agents_router = APIRouter(prefix="/agents", tags=["agents"])
 multi_agent_router = APIRouter(prefix="/multi-agent", tags=["multi-agent"])
@@ -32,26 +33,6 @@ class MultiAgentRunRequest(BaseModel):
 
 class ApprovalResolution(BaseModel):
     approved: bool = Field(default=True)
-
-
-def _require_multi_agent_owner(task_id: str, user: AuthenticatedUser) -> None:
-    """Enforce ownership for multi-agent task routes.
-
-    Uses the same ProjectService.task_scope() path used by v1 task endpoints
-    so that the two route families share one consistent authorization check.
-    Raises HTTP 404 for both missing and unauthorised tasks to avoid leaking
-    existence information.
-
-    Legacy tasks that are not attached to any project are only accessible to
-    ADMIN users; regular users cannot access unscoped tasks regardless of
-    whether they know the task ID.
-    """
-    scope = ProjectService.task_scope(task_id, user.user_id)
-    if not scope:
-        # Task exists but has no project affiliation.
-        # Only ADMIN may access legacy/unscoped tasks.
-        if user.role != UserRole.ADMIN:
-            raise HTTPException(status_code=404, detail="Task not found")
 
 
 # ── Agent Registry Endpoints ──────────────────────────────────────────
@@ -160,7 +141,7 @@ def get_task_status(
     task_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    _require_multi_agent_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     state = MultiAgentService.get_state(task_id)
     if not state:
         raise HTTPException(status_code=404, detail="Multi-agent task not found")
@@ -179,7 +160,7 @@ def get_task_subtasks(
     task_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    _require_multi_agent_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     state = MultiAgentService.get_state(task_id)
     if not state:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -191,7 +172,7 @@ def get_task_messages(
     task_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    _require_multi_agent_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     history = AgentMessageBus.get_history(task_id)
     return [m.model_dump() for m in history]
 
@@ -201,7 +182,7 @@ def get_task_report(
     task_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    _require_multi_agent_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     report = MultiAgentService.get_report(task_id)
     if not report:
         raise HTTPException(status_code=404, detail="Report not available")
@@ -214,6 +195,6 @@ def resolve_approval(
     res: Optional[ApprovalResolution] = None,
     user: AuthenticatedUser = Depends(require_role(UserRole.DEVELOPER)),
 ) -> TaskResult:
-    _require_multi_agent_owner(task_id, user)
+    TaskAccessService.require_task_access(task_id, user)
     approved = res.approved if res is not None else True
     return MultiAgentService.resume_approval(task_id=task_id, approved=approved)
