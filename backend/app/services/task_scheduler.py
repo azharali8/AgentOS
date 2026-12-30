@@ -76,6 +76,12 @@ class TaskScheduler:
         lock_token = DistributedLock.acquire("agentos:scheduler:dispatch", s_id, ttl_seconds=10)
 
         try:
+            # Actively reconcile overdue leases before selecting eligible work.
+            try:
+                TaskLeaseService.reconcile_expired_leases()
+            except Exception as rec_exc:
+                logger.warning("Expired lease reconciliation encountered error: %s", rec_exc)
+
             with get_db_session() as session:
                 # 1. Fetch highest priority queued items and extract fields
                 queued_rows = (
@@ -117,8 +123,22 @@ class TaskScheduler:
                                     w.status = WorkerStatus.BUSY
                                 w_session.commit()
 
-                        # 5. Mark task queue entry DISPATCHED
-                        TaskQueue.update_status(task_id, QueueStatus.DISPATCHED, worker_id=worker_id, fencing_token=fencing_token)
+                        # 5. Keep queue entry in RUNNING if acquire_lease already claimed it;
+                        # only advance from eligible pre-run states so we never regress RUNNING -> DISPATCHED.
+                        with get_db_session() as q_session:
+                            q_session.query(QueueEntryModel).filter(
+                                QueueEntryModel.task_id == task_id,
+                                QueueEntryModel.current_fencing_token == fencing_token,
+                                QueueEntryModel.status.in_([QueueStatus.QUEUED, QueueStatus.RECOVERY_REQUIRED]),
+                            ).update(
+                                {
+                                    QueueEntryModel.status: QueueStatus.DISPATCHED,
+                                    QueueEntryModel.assigned_worker_id: worker_id,
+                                    QueueEntryModel.dispatched_at: datetime.datetime.now(datetime.timezone.utc),
+                                },
+                                synchronize_session=False,
+                            )
+                            q_session.commit()
 
                         EventService.record_event(
                             task_id=task_id,

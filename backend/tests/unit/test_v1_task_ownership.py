@@ -327,7 +327,7 @@ def test_v1_resume_requires_developer_for_waiting_approval_only(v1_security_ctx,
     monkeypatch.setattr(
         MultiAgentService,
         "resume_approval",
-        lambda task_id, approved=True: called.append((task_id, approved)) or TaskService.get_task(task_id),
+        lambda task_id, approved=True, **kwargs: called.append((task_id, approved)) or TaskService.get_task(task_id),
     )
 
     # USER cannot resume an owned WAITING_APPROVAL task (403, resume_approval never called)

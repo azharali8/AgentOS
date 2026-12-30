@@ -282,20 +282,34 @@ class AgentOSCommandGateway:
             from backend.app.models.approval import ApprovalStatus
 
             record = ApprovalManager.get_approval(approval_id)
+            if not record:
+                return {
+                    "status": "error",
+                    "tts_message": f"Could not find pending approval {approval_id[:8]}.",
+                }
             status_enum = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+            resolved_by = user_id or "dev-default"
             success = ApprovalManager.resolve_approval(
                 approval_id=approval_id,
                 status=status_enum,
                 reason=reason,
-                resolved_by=user_id or "dev-default",
+                resolved_by=resolved_by,
+                task_id=record.task_id,
             )
             verb = "approved" if approved else "rejected"
-            if success and record:
+            if success:
                 from backend.app.services.multi_agent_service import MultiAgentService
                 from backend.app.services.audit_service import AuditService
                 AuditService.record(action="VOICE_APPROVAL_RESOLVED", status="SUCCESS", user_id=user_id,
                                     target_entity="approval", target_id=approval_id, details={"approved": approved})
-                MultiAgentService.resume_approval(record.task_id, approved=approved)
+                MultiAgentService.resume_approval(
+                    record.task_id,
+                    approved=approved,
+                    approval_id=approval_id,
+                    resolved_by=resolved_by,
+                    reason=reason,
+                    already_resolved=True,
+                )
                 return {
                     "status": "ok",
                     "approval_id": approval_id,

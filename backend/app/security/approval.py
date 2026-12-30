@@ -78,18 +78,109 @@ class ApprovalManager:
             )
 
     @classmethod
-    def resolve_approval(cls, approval_id: str, status: ApprovalStatus, reason: str = "", resolved_by: str = "system") -> bool:
+    def resolve_approval(
+        cls,
+        approval_id: str,
+        status: ApprovalStatus,
+        reason: str = "",
+        resolved_by: str = "system",
+        task_id: Optional[str] = None,
+    ) -> bool:
+        if status not in (ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
+            raise ValueError(f"Invalid approval resolution status: {status}")
         with get_db_session() as session:
-            repo = ApprovalRepository(session)
-            model = repo.get_by_id(approval_id)
-            if model and model.status == ApprovalStatus.PENDING.value:
-                model.status = status.value
-                model.resolution_reason = reason
-                model.resolved_at = datetime.now(timezone.utc)
-                model.resolved_by = resolved_by
-                repo.update(model)
-                return True
-        return False
+            query = session.query(ApprovalModel).filter(
+                ApprovalModel.approval_id == approval_id,
+                ApprovalModel.status == ApprovalStatus.PENDING.value,
+            )
+            if task_id is not None:
+                query = query.filter(ApprovalModel.task_id == task_id)
+            updated = query.update(
+                {
+                    ApprovalModel.status: status.value,
+                    ApprovalModel.resolution_reason: reason,
+                    ApprovalModel.resolved_at: datetime.now(timezone.utc),
+                    ApprovalModel.resolved_by: resolved_by,
+                },
+                synchronize_session=False,
+            )
+            session.commit()
+            return updated == 1
+
+    @classmethod
+    def get_pending_approvals_for_task(cls, task_id: str) -> List[ApprovalRequest]:
+        with get_db_session() as session:
+            models = (
+                session.query(ApprovalModel)
+                .filter(
+                    ApprovalModel.task_id == task_id,
+                    ApprovalModel.status == ApprovalStatus.PENDING.value,
+                )
+                .all()
+            )
+            from backend.app.models.tool import RiskLevel
+            return [
+                ApprovalRequest(
+                    approval_id=model.approval_id,
+                    task_id=model.task_id,
+                    step_id=model.step_id,
+                    tool_name=model.tool_name,
+                    operation=model.operation,
+                    arguments_hash=model.arguments_hash,
+                    arguments_summary=model.arguments_summary,
+                    risk_level=RiskLevel(model.risk_level),
+                    reason=model.resolution_reason or "",
+                    status=ApprovalStatus(model.status),
+                    created_at=model.created_at.replace(tzinfo=timezone.utc),
+                    resolved_at=model.resolved_at.replace(tzinfo=timezone.utc) if model.resolved_at else None,
+                    resolved_by=model.resolved_by,
+                )
+                for model in models
+            ]
+
+    @classmethod
+    def claim_or_verify_for_task(
+        cls,
+        task_id: str,
+        approved: bool,
+        approval_id: Optional[str] = None,
+        resolved_by: str = "system",
+        reason: str = "",
+        already_resolved: bool = False,
+    ) -> str:
+        """Atomically resolve a task's approval, or verify an already-resolved decision."""
+        expected_status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+        if already_resolved:
+            if not approval_id:
+                raise ValueError("approval_id is required when already_resolved=True.")
+            record = cls.get_approval(approval_id)
+            if record is None or record.task_id != task_id:
+                raise ValueError(f"Approval '{approval_id}' is missing or belongs to another task.")
+            if record.status != expected_status:
+                raise ValueError(
+                    f"Approval '{approval_id}' status '{record.status.value}' does not match expected '{expected_status.value}'."
+                )
+            return approval_id
+
+        if approval_id is not None:
+            target_id = approval_id
+        else:
+            pending = cls.get_pending_approvals_for_task(task_id)
+            if len(pending) > 1:
+                raise ValueError(f"Multiple pending approvals exist for task '{task_id}'; approval_id is required.")
+            if not pending:
+                raise ValueError(f"No pending approval found for task '{task_id}'.")
+            target_id = pending[0].approval_id
+
+        if not cls.resolve_approval(
+            approval_id=target_id,
+            status=expected_status,
+            reason=reason,
+            resolved_by=resolved_by,
+            task_id=task_id,
+        ):
+            raise ValueError(f"Approval '{target_id}' is missing, belongs to another task, or is already resolved.")
+        return target_id
         
     @classmethod
     def verify_request(cls, approval_id: str, task_id: str, step_id: str, tool_name: str, operation: str, arguments: Dict[str, Any]) -> bool:

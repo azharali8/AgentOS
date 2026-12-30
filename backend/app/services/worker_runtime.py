@@ -106,6 +106,9 @@ class WorkerRuntime:
                                 fencing_token=info["fencing_token"],
                             )
                         except Exception as exc:
+                            lease_lost = info.get("lease_lost")
+                            if lease_lost is not None:
+                                lease_lost.set()
                             logger.warning("Worker %s lease renewal failed for task %s: %s", self.worker_id, task_id, exc)
 
                 WorkerManager.heartbeat(self.worker_id, active_tasks=active_count)
@@ -137,55 +140,85 @@ class WorkerRuntime:
         lease_info = TaskLeaseService.get_active_lease(task_id)
         lease_id = lease_info["lease_id"] if lease_info else f"lease-{task_id}"
 
+        lease_lost = threading.Event()
         with self._lock:
             self._active_tasks[task_id] = {
                 "lease_id": lease_id,
                 "fencing_token": fencing_token,
                 "started_at": time.time(),
+                "lease_lost": lease_lost,
             }
 
         exec_thread = threading.Thread(
             target=self._execute_task,
-            args=(task_id, lease_id, fencing_token),
+            args=(task_id, lease_id, fencing_token, lease_lost),
             daemon=True,
             name=f"task-exec-{task_id[:8]}",
         )
         exec_thread.start()
 
-    def _execute_task(self, task_id: str, lease_id: str, fencing_token: int) -> None:
-        """Run task execution logic under fencing verification."""
+    def _execute_task(
+        self,
+        task_id: str,
+        lease_id: str,
+        fencing_token: int,
+        lease_lost: Optional[threading.Event] = None,
+    ) -> None:
+        """Run task execution logic under fencing verification and cooperative lease-loss checks."""
+        loss_event = lease_lost if lease_lost is not None else threading.Event()
         try:
-            # 1. Verify fencing token before starting
-            TaskLeaseService.verify_fencing_token(task_id, fencing_token, self.worker_id)
-            TaskQueue.update_status(task_id, QueueStatus.RUNNING, worker_id=self.worker_id, fencing_token=fencing_token)
-            TaskService.update_task_status(task_id, TaskStatus.PLANNING)
+            # 1. Verify fencing token before starting (fail closed on False).
+            if loss_event.is_set() or not TaskLeaseService.verify_fencing_token(task_id, fencing_token, self.worker_id):
+                raise FencingTokenMismatchError(
+                    f"Worker {self.worker_id} does not hold a valid lease for task {task_id} with token {fencing_token}"
+                )
+            if not TaskQueue.update_status(task_id, QueueStatus.RUNNING, worker_id=self.worker_id, fencing_token=fencing_token):
+                raise FencingTokenMismatchError(
+                    f"Worker {self.worker_id} failed fenced queue update for task {task_id} with token {fencing_token}"
+                )
+            if not TaskService.update_task_status(task_id, TaskStatus.PLANNING, fencing_token=fencing_token, worker_id=self.worker_id):
+                raise FencingTokenMismatchError(
+                    f"Worker {self.worker_id} failed fenced task update for task {task_id} with token {fencing_token}"
+                )
 
             task = TaskService.get_task(task_id)
             instruction = task.user_request if task else "Execute distributed task"
 
             # 2. Execute multi-agent graph with lease/worker context
             try:
-                result = MultiAgentService.start_task(instruction=instruction, sync=True, task_id=task_id)
+                result = MultiAgentService.start_task(
+                    instruction=instruction,
+                    sync=True,
+                    task_id=task_id,
+                    fencing_token=fencing_token,
+                    worker_id=self.worker_id,
+                )
+                if loss_event.is_set():
+                    logger.warning("Worker %s observed lease loss after executing task %s; skipping authoritative writes.", self.worker_id, task_id)
+                    return
                 queue_status = {
                     TaskStatus.COMPLETED: QueueStatus.COMPLETED,
                     TaskStatus.CANCELLED: QueueStatus.CANCELLED,
                     TaskStatus.WAITING_APPROVAL: QueueStatus.PAUSED,
                     TaskStatus.PAUSED: QueueStatus.PAUSED,
                 }.get(result.status, QueueStatus.FAILED)
-                TaskQueue.update_status(task_id, queue_status)
+                TaskQueue.update_status(task_id, queue_status, worker_id=self.worker_id, fencing_token=fencing_token)
             except Exception as exc:
-                TaskService.set_error(task_id, str(exc))
-                TaskQueue.update_status(task_id, QueueStatus.FAILED)
+                if loss_event.is_set():
+                    logger.warning("Worker %s observed lease loss during error handling for task %s; skipping writes.", self.worker_id, task_id)
+                    return
+                TaskService.set_error(task_id, str(exc), fencing_token=fencing_token, worker_id=self.worker_id)
+                TaskQueue.update_status(task_id, QueueStatus.FAILED, worker_id=self.worker_id, fencing_token=fencing_token)
 
             # 3. Release lease upon normal completion
             TaskLeaseService.release_lease(lease_id, self.worker_id, fencing_token)
 
         except FencingTokenMismatchError as fte:
             logger.error("Worker %s aborted task %s due to fencing token mismatch: %s", self.worker_id, task_id, fte)
-            TaskQueue.update_status(task_id, QueueStatus.RECOVERY_REQUIRED)
         except Exception as e:
             logger.error("Worker %s encountered execution error on task %s: %s", self.worker_id, task_id, e)
-            TaskQueue.update_status(task_id, QueueStatus.FAILED)
+            if not loss_event.is_set():
+                TaskQueue.update_status(task_id, QueueStatus.FAILED, worker_id=self.worker_id, fencing_token=fencing_token)
         finally:
             with self._lock:
                 self._active_tasks.pop(task_id, None)

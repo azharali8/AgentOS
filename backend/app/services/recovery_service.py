@@ -95,23 +95,14 @@ class RecoveryService:
         try:
             from backend.app.services.worker_manager import WorkerManager
             from backend.app.services.task_lease import TaskLeaseService
-            from backend.app.services.task_queue import TaskQueue
 
             # 1. Sweep and detect stale/unhealthy workers
             health_summary = WorkerManager.check_worker_health()
             recovered_workers = health_summary.get("unhealthy_workers", []) + health_summary.get("offline_workers", [])
 
-            # 2. Expire old leases and requeue tasks
-            expired_leases = TaskLeaseService.get_expired_leases()
-            for l in expired_leases:
-                TaskLeaseService.expire_lease(l.lease_id)
-                TaskQueue.requeue(l.task_id, reason=f"Lease {l.lease_id} expired on worker {l.worker_id}")
-                expired_leases_count += 1
-                EventService.record_event(
-                    task_id=l.task_id,
-                    event_type="TASK_WORKER_RECOVERED",
-                    payload={"worker_id": l.worker_id, "lease_id": l.lease_id},
-                )
+            # 2. Atomically expire overdue leases and reconcile task/queue state
+            reconciled_lease_ids = TaskLeaseService.reconcile_expired_leases()
+            expired_leases_count = len(reconciled_lease_ids)
         except Exception as exc:
             logger.warning("Distributed worker recovery encountered error: %s", exc)
 

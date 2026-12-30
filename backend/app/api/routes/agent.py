@@ -3,6 +3,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from backend.app.models.task import TaskRequest, TaskResult
 from backend.app.services.agent_service import AgentService
+from backend.app.services.task_service import TaskService
 
 router = APIRouter()
 
@@ -17,6 +18,7 @@ def run_agent(
     Returns task_id immediately; poll GET /tasks/{task_id} for status.
     """
     try:
+        TaskService.validate_idempotency_key(idempotency_key)
         return AgentService.invoke_workflow(request, idempotency_key=idempotency_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -32,6 +34,7 @@ def run_agent_sync(
     Blocks until the task completes or fails. Intended for testing.
     """
     try:
+        TaskService.validate_idempotency_key(idempotency_key)
         return AgentService.invoke_workflow_sync(request, idempotency_key=idempotency_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

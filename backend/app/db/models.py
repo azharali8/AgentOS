@@ -1,5 +1,5 @@
 import datetime
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 from backend.app.db.database import Base
 
@@ -45,6 +45,7 @@ class TaskModel(Base):
     final_response = Column(Text, nullable=True)
     error = Column(Text, nullable=True)
     thread_id = Column(String(36), nullable=True)
+    idempotency_key = Column(Text, nullable=True)
     task_metadata = Column(JSON, nullable=True)
 
     approvals = relationship("ApprovalModel", back_populates="task", cascade="all, delete-orphan")
@@ -56,6 +57,7 @@ class TaskModel(Base):
         Index("ix_tasks_status", "status"),
         Index("ix_tasks_created_at", "created_at"),
         Index("ix_tasks_thread_id", "thread_id"),
+        Index("uq_tasks_idempotency_key", "idempotency_key", unique=True),
     )
 
 class ApprovalModel(Base):
@@ -379,6 +381,19 @@ class TaskLeaseModel(Base):
         Index("ix_task_leases_worker_id", "worker_id"),
         Index("ix_task_leases_status", "status"),
         Index("ix_task_leases_expires", "lease_expires_at"),
+        Index(
+            "uq_task_leases_one_active_per_task",
+            "task_id",
+            unique=True,
+            sqlite_where=text("status = 'ACTIVE'"),
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
+        Index(
+            "uq_task_leases_task_fencing_token",
+            "task_id",
+            "fencing_token",
+            unique=True,
+        ),
     )
 
 

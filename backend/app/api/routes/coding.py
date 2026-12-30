@@ -24,6 +24,7 @@ class CodingTaskRequest(BaseModel):
 
 class CodingApprovalResolution(BaseModel):
     approved: bool = Field(default=True, description="Approve or reject proposed code patch.")
+    approval_id: Optional[str] = Field(default=None, description="Specific pending approval ID when multiple exist.")
 
 
 @router.post("/run", response_model=TaskResult)
@@ -102,4 +103,15 @@ def resolve_coding_approval(
 ) -> TaskResult:
     """Resolve human approval and resume the autonomous coding workflow."""
     TaskAccessService.require_task_access(task_id, user)
-    return CodingService.resume_approval(task_id=task_id, approved=resolution.approved)
+    try:
+        result = CodingService.resume_approval(
+            task_id=task_id,
+            approved=resolution.approved,
+            approval_id=resolution.approval_id,
+            resolved_by=user.user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not result:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return result

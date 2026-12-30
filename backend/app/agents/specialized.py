@@ -212,7 +212,7 @@ class CodingAgent:
             "CODING_CHANGES_PROMPT:\n"
             "Implement the instruction using the supplied repository context. Return JSON only: "
             '{"files": [{"path": "relative/path", "content": "complete updated file contents"}]}. '
-            "Include new files and tests needed by the instruction. Preserve unrelated content. "
+            "Include only new files requested by original_user_request. Create or modify test files only when original_user_request explicitly requests tests or clearly requires them; do not automatically generate extra test files when not requested. Preserve unrelated content. "
             "Perform this subtask in support of original_user_request. Respect applied dependency work; do not repeat completed implementation or unrelated subtasks. Return each file exactly once. "
             "Return executable complete code, no placeholders or shell commands. Keep small applications compact. "
             "Preserve existing test assertions, test functions, fixture decorators, and imports from the real application. "
@@ -231,7 +231,7 @@ class CodingAgent:
         import re
         workspace_files = self.intelligence.get_first_workspace_files(max_files=settings.MAX_REPOSITORY_FILES)
         require_tests = (
-            bool(re.search(r"\b(?:add|write|create|include)\b[^.\n]{0,100}\btests?\b", subtask.description, re.I))
+            bool(re.search(r"\b(?:add|write|create|include)\b[^.\n]{0,100}\btests?\b", context["original_user_request"], re.I))
             and any(name.endswith(".py") for name in workspace_files)
             and not any(Path(name).name.startswith("test_") or Path(name).name.endswith("_test.py") for name in workspace_files)
         )
