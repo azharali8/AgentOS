@@ -41,7 +41,7 @@ MULTI_AGENT_DECOMPOSE_PROMPT = """MULTI_AGENT_DECOMPOSE_PROMPT:
 You are the Supervisor. Return a minimal engineering plan as JSON matching RESPONSE_SCHEMA.
 Each subtask needs a unique subtask_id, description, assigned_agent, dependencies and target_files.
 Dependencies reference earlier IDs only. Use 1 to 6 subtasks.
-Workers: research (inspect), coding (write implementation AND tests), testing (RUN existing tests),
+Workers: research (inspect), coding (implement requested functionality; write or modify test files only when explicitly requested by the original user request or clearly required by the stated task scope), testing (RUN relevant existing tests and report results),
 reviewer (review implementation and actual results), debugger (diagnose observed failures),
 documentation, security, data_engineer, devops, cybersecurity (admin only).
 For a NEW APPLICATION, use a cohesive coding step -> testing -> reviewer, in that dependency order.
@@ -240,9 +240,9 @@ class TaskDecomposer:
         inst = instruction.lower()
         if any(word in inst for word in ("create", "build", "implement")):
             return [
-                SubTask(task_id=task_id, subtask_id="build", description=instruction + " Include executable tests.",
+                SubTask(task_id=task_id, subtask_id="build", description=instruction,
                         assigned_agent=AgentType.CODING, target_files=target_files),
-                SubTask(task_id=task_id, subtask_id="test", description="Run the generated test suite",
+                SubTask(task_id=task_id, subtask_id="test", description="Run relevant existing tests and report results",
                         assigned_agent=AgentType.TESTING, dependencies=["build"]),
                 SubTask(task_id=task_id, subtask_id="review", description="Review the implementation and actual test evidence against the user request",
                         assigned_agent=AgentType.REVIEWER, dependencies=["test"]),

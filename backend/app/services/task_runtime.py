@@ -116,6 +116,23 @@ class TaskRuntime:
             raise ValueError(f"Task '{task_id}' not found.")
 
         cls.validate_transition(task.status, TaskStatus.EXECUTING)
+
+        from backend.app.services.multi_agent_service import MultiAgentService
+        if task.status == TaskStatus.WAITING_APPROVAL:
+            # Delegate to MultiAgentService so pending approval is atomically
+            # resolved before transitioning the task to EXECUTING.
+            result = MultiAgentService.resume_approval(task_id, approved=True, resolved_by=user_id or "system")
+            EventService.record_event(task_id, "TASK_RESUMED", payload={"resumed_by": user_id or "system"})
+            AuditService.record(
+                action="TASK_RESUME",
+                status="SUCCESS",
+                user_id=user_id,
+                target_entity="task",
+                target_id=task_id,
+                details={"previous_status": task.status.value},
+            )
+            return result
+
         TaskService.update_task_status(task_id, TaskStatus.EXECUTING)
         EventService.record_event(task_id, "TASK_RESUMED", payload={"resumed_by": user_id or "system"})
         AuditService.record(
@@ -126,10 +143,6 @@ class TaskRuntime:
             target_id=task_id,
             details={"previous_status": task.status.value},
         )
-
-        from backend.app.services.multi_agent_service import MultiAgentService
-        if task.status == TaskStatus.WAITING_APPROVAL:
-            return MultiAgentService.resume_approval(task_id, approved=True)
 
         return TaskService.get_task(task_id)
 

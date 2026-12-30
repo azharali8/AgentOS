@@ -39,27 +39,24 @@ class MultiAgentService:
         task_id: Optional[str] = None,
         project_id: Optional[str] = None,
         owner_id: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+        worker_id: Optional[str] = None,
     ) -> TaskResult:
         """Create task, attach project ownership if provided, and invoke multi-agent StateGraph."""
         if (project_id is None) != (owner_id is None):
             raise ValueError("Both project_id and owner_id must be provided together.")
+        fence_kw = (
+            {"fencing_token": fencing_token, "worker_id": worker_id}
+            if (fencing_token is not None or worker_id is not None)
+            else {}
+        )
 
         task_req = TaskRequest(instruction=instruction)
-        existed_before = False
         if task_id:
             task = TaskService.get_task(task_id)
-            existed_before = task is not None
+            created = False
         else:
-            if idempotency_key:
-                from backend.app.db.database import get_db_session
-                from backend.app.db.models import TaskModel
-                with get_db_session() as db:
-                    existing_rows = db.query(TaskModel).filter(TaskModel.task_metadata.is_not(None)).all()
-                    existed_before = any(
-                        (r.task_metadata or {}).get("idempotency_key") == idempotency_key
-                        for r in existing_rows
-                    )
-            task = TaskService.create_task(task_req, idempotency_key=idempotency_key)
+            task, created = TaskService.create_task_with_status(task_req, idempotency_key=idempotency_key)
         if task is None or task.user_request != instruction:
             raise ValueError("Execution must reference the existing task's instruction")
         task_id = task.task_id
@@ -73,24 +70,22 @@ class MultiAgentService:
                 if owned_scope.get("project_id") != project_id:
                     raise ValueError("Task is already attached to a different project.")
             else:
-                if existed_before:
+                if not created:
                     raise ValueError("Cannot attach an existing unscoped task to a project.")
                 try:
                     ProjectService.attach_task(task_id, project_id, None, owner_id, instruction)
                 except Exception as exc:
-                    if not existed_before:
-                        TaskService.set_error(task_id, f"Failed to attach task to project: {exc}")
+                    TaskService.set_error(task_id, f"Failed to attach task to project: {exc}", **fence_kw)
                     raise
                 persisted_scope = ProjectService.task_scope(task_id, owner_id)
                 if persisted_scope.get("project_id") != project_id:
-                    if not existed_before:
-                        TaskService.set_error(task_id, "Task ownership verification failed after attachment.")
+                    TaskService.set_error(task_id, "Task ownership verification failed after attachment.", **fence_kw)
                     raise RuntimeError("Task ownership verification failed after attachment.")
 
-        if task.status not in (TaskStatus.PENDING, TaskStatus.PLANNING):
+        if task.status not in (TaskStatus.PENDING, TaskStatus.PLANNING, TaskStatus.RECOVERY_REQUIRED):
             return task
 
-        TaskService.update_task_status(task_id, TaskStatus.PLANNING)
+        TaskService.update_task_status(task_id, TaskStatus.PLANNING, **fence_kw)
 
         initial_state: MultiAgentState = {
             "task_id": task_id,
@@ -120,11 +115,28 @@ class MultiAgentService:
                 initial_state["selected_model"] = getattr(provider, "model", None)
                 from backend.app.services.event_service import EventService
                 EventService.record_event(task_id, "MODEL_SELECTED", payload={"model": initial_state["selected_model"]})
-                TaskService.update_task_status(task_id, TaskStatus.EXECUTING)
-                result_state = graph.invoke(initial_state, config=config)
+                TaskService.update_task_status(task_id, TaskStatus.EXECUTING, **fence_kw)
+                snap = graph.get_state(config)
+                if snap is not None and (getattr(snap, "next", None) or getattr(snap, "tasks", None)):
+                    interrupts = [i for t in (getattr(snap, "tasks", None) or ()) for i in getattr(t, "interrupts", ())]
+                    if interrupts or any("approval" in n for n in (getattr(snap, "next", None) or ())):
+                        is_capacity = any(
+                            isinstance(getattr(i, "value", None), dict) and i.value.get("kind") == "cloud_capacity"
+                            for i in interrupts
+                        )
+                        TaskService.update_task_status(
+                            task_id,
+                            TaskStatus.PAUSED if is_capacity else TaskStatus.WAITING_APPROVAL,
+                            **fence_kw,
+                        )
+                        return
+                    # Existing mid-graph checkpoint: resume from checkpoint rather than restarting fresh.
+                    result_state = graph.invoke(None, config=config)
+                else:
+                    result_state = graph.invoke(initial_state, config=config)
                 _active_multi_agent_states[task_id] = result_state
 
-                MultiAgentService._persist_outcome(task_id, result_state, graph, config)
+                MultiAgentService._persist_outcome(task_id, result_state, graph, config, **fence_kw)
             except GraphInterrupt as exc:
                 try:
                     snap = graph.get_state(config)
@@ -132,11 +144,11 @@ class MultiAgentService:
                         _active_multi_agent_states[task_id] = dict(snap.values)
                 except Exception:
                     pass
-                TaskService.update_task_status(task_id, TaskStatus.PAUSED if "cloud_capacity" in str(exc) else TaskStatus.WAITING_APPROVAL)
+                TaskService.update_task_status(task_id, TaskStatus.PAUSED if "cloud_capacity" in str(exc) else TaskStatus.WAITING_APPROVAL, **fence_kw)
                 logger.info("Multi-agent task %s paused for approval: %s", task_id, exc)
             except Exception as exc:
                 logger.error("Multi-agent task %s error: %s", task_id, exc, exc_info=True)
-                TaskService.set_error(task_id, str(exc))
+                TaskService.set_error(task_id, str(exc), **fence_kw)
 
         if sync:
             _run()
@@ -147,8 +159,30 @@ class MultiAgentService:
         return TaskService.get_task(task_id)
 
     @staticmethod
-    def resume_approval(task_id: str, approved: bool = True) -> TaskResult:
+    def resume_approval(
+        task_id: str,
+        approved: bool = True,
+        approval_id: Optional[str] = None,
+        resolved_by: str = "system",
+        reason: str = "",
+        already_resolved: bool = False,
+    ) -> Optional[TaskResult]:
         """Resume an interrupted multi-agent graph waiting for human approval."""
+        terminal_statuses = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+        existing = TaskService.get_task(task_id)
+        if existing is None or existing.status in terminal_statuses:
+            return existing
+
+        from backend.app.security.approval import ApprovalManager
+        ApprovalManager.claim_or_verify_for_task(
+            task_id=task_id,
+            approved=approved,
+            approval_id=approval_id,
+            resolved_by=resolved_by,
+            reason=reason,
+            already_resolved=already_resolved,
+        )
+
         graph = get_multi_agent_graph()
         config = {"configurable": {"thread_id": task_id}}
 
@@ -163,7 +197,9 @@ class MultiAgentService:
             MultiAgentService._persist_outcome(task_id, result_state, graph, config)
         except Exception as exc:
             logger.error("Error resuming multi-agent task %s: %s", task_id, exc, exc_info=True)
-            TaskService.set_error(task_id, str(exc))
+            current = TaskService.get_task(task_id)
+            if current is not None and current.status not in terminal_statuses:
+                TaskService.set_error(task_id, str(exc))
 
         return TaskService.get_task(task_id)
 
@@ -193,22 +229,27 @@ class MultiAgentService:
         return TaskService.get_task(task_id)
 
     @staticmethod
-    def _persist_outcome(task_id, state, graph, config):
+    def _persist_outcome(task_id, state, graph, config, fencing_token: Optional[int] = None, worker_id: Optional[str] = None):
+        fence_kw = (
+            {"fencing_token": fencing_token, "worker_id": worker_id}
+            if (fencing_token is not None or worker_id is not None)
+            else {}
+        )
         current = TaskService.get_task(task_id)
         if current and current.status == TaskStatus.CANCELLED:
             return
         snapshot = graph.get_state(config)
         if state.get("__interrupt__") or (snapshot and any("approval" in n for n in snapshot.next)):
             is_capacity = any(getattr(i, 'value', {}).get('kind') == 'cloud_capacity' for i in state.get('__interrupt__', []) if isinstance(getattr(i, 'value', None), dict))
-            TaskService.update_task_status(task_id, TaskStatus.PAUSED if is_capacity else TaskStatus.WAITING_APPROVAL)
+            TaskService.update_task_status(task_id, TaskStatus.PAUSED if is_capacity else TaskStatus.WAITING_APPROVAL, **fence_kw)
             return
         status = state.get("status", "FAILED")
         if status == "COMPLETED":
-            TaskService.set_final_response(task_id, state.get("final_response", ""))
+            TaskService.set_final_response(task_id, state.get("final_response", ""), **fence_kw)
         elif status in ("CANCELLED", "PAUSED", "WAITING_APPROVAL"):
-            TaskService.update_task_status(task_id, TaskStatus(status))
+            TaskService.update_task_status(task_id, TaskStatus(status), **fence_kw)
         else:
-            TaskService.set_error(task_id, state.get("error") or state.get("final_response") or "Supervisor execution failed")
+            TaskService.set_error(task_id, state.get("error") or state.get("final_response") or "Supervisor execution failed", **fence_kw)
         # Reservations protect only workspace-dependent live/checkpointed work.
         # Terminal outcomes must release explicitly; WAITING_APPROVAL/PAUSED are
         # deliberately retained by the blocker state checks.

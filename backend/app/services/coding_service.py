@@ -93,11 +93,17 @@ class CodingService:
         graph = get_coding_graph()
         config = {"configurable": {"thread_id": task_id}}
 
+        terminal_statuses = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+
         def _run():
             try:
                 TaskService.update_task_status(task_id, TaskStatus.EXECUTING)
                 result_state = graph.invoke(initial_state, config=config)
                 _active_coding_states[task_id] = result_state
+
+                current = TaskService.get_task(task_id)
+                if current is not None and current.status in terminal_statuses:
+                    return
 
                 # Check if interrupted waiting for approval
                 current_graph_state = graph.get_state(config)
@@ -107,10 +113,14 @@ class CodingService:
 
                 final_status = result_state.get("final_status", "COMPLETED")
                 if final_status == "COMPLETED":
-                    TaskService.update_task_status(task_id, TaskStatus.COMPLETED)
+                    TaskService.set_final_response(task_id, result_state.get("final_response", ""))
                 else:
-                    TaskService.update_task_status(task_id, TaskStatus.FAILED)
-                TaskService.set_final_response(task_id, result_state.get("final_response", ""))
+                    error_detail = (
+                        result_state.get("error")
+                        or result_state.get("final_response")
+                        or f"Coding workflow ended with status {final_status}"
+                    )
+                    TaskService.set_error(task_id, str(error_detail))
             except GraphInterrupt as exc:
                 # LangGraph paused at interrupt() — approval required.
                 # Capture state snapshot before interrupt so get_coding_state() works.
@@ -132,11 +142,15 @@ class CodingService:
                                 state_snap["approval_id"] = val["approval_id"]
                 except Exception:
                     pass
-                TaskService.update_task_status(task_id, TaskStatus.WAITING_APPROVAL)
+                current = TaskService.get_task(task_id)
+                if current is not None and current.status not in terminal_statuses:
+                    TaskService.update_task_status(task_id, TaskStatus.WAITING_APPROVAL)
                 logger.info("Coding task %s paused for approval: %s", task_id, exc)
             except Exception as exc:
                 logger.error("Coding task %s encountered error: %s", task_id, exc, exc_info=True)
-                TaskService.set_error(task_id, str(exc))
+                current = TaskService.get_task(task_id)
+                if current is not None and current.status not in terminal_statuses:
+                    TaskService.set_error(task_id, str(exc))
 
         if sync:
             _run()
@@ -147,8 +161,30 @@ class CodingService:
         return TaskService.get_task(task_id)
 
     @staticmethod
-    def resume_approval(task_id: str, approved: bool = True) -> TaskResult:
+    def resume_approval(
+        task_id: str,
+        approved: bool = True,
+        approval_id: Optional[str] = None,
+        resolved_by: str = "system",
+        reason: str = "",
+        already_resolved: bool = False,
+    ) -> Optional[TaskResult]:
         """Resume an interrupted coding graph waiting for human approval."""
+        terminal_statuses = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+        existing = TaskService.get_task(task_id)
+        if existing is None or existing.status in terminal_statuses:
+            return existing
+
+        from backend.app.security.approval import ApprovalManager
+        ApprovalManager.claim_or_verify_for_task(
+            task_id=task_id,
+            approved=approved,
+            approval_id=approval_id,
+            resolved_by=resolved_by,
+            reason=reason,
+            already_resolved=already_resolved,
+        )
+
         graph = get_coding_graph()
         config = {"configurable": {"thread_id": task_id}}
 
@@ -160,15 +196,25 @@ class CodingService:
             )
             _active_coding_states[task_id] = result_state
 
+            current = TaskService.get_task(task_id)
+            if current is not None and current.status in terminal_statuses:
+                return current
+
             final_status = result_state.get("final_status", "COMPLETED")
             if final_status == "COMPLETED":
-                TaskService.update_task_status(task_id, TaskStatus.COMPLETED)
+                TaskService.set_final_response(task_id, result_state.get("final_response", ""))
             else:
-                TaskService.update_task_status(task_id, TaskStatus.FAILED)
-            TaskService.set_final_response(task_id, result_state.get("final_response", ""))
+                error_detail = (
+                    result_state.get("error")
+                    or result_state.get("final_response")
+                    or f"Coding workflow ended with status {final_status}"
+                )
+                TaskService.set_error(task_id, str(error_detail))
         except Exception as exc:
             logger.error("Error resuming coding approval for task %s: %s", task_id, exc, exc_info=True)
-            TaskService.set_error(task_id, str(exc))
+            current = TaskService.get_task(task_id)
+            if current is not None and current.status not in terminal_statuses:
+                TaskService.set_error(task_id, str(exc))
 
         return TaskService.get_task(task_id)
 

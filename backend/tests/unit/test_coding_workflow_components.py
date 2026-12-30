@@ -148,3 +148,342 @@ def test_coding_api_endpoints():
     resp = client.get("/api/coding/nonexistent-task-id/report")
     assert resp.status_code == 404
 
+
+def _seed_coding_approval(task_id: str) -> str:
+    from backend.app.models.approval import ApprovalRequest
+    from backend.app.models.tool import RiskLevel
+    from backend.app.security.approval import ApprovalManager
+    return ApprovalManager.request_approval(
+        ApprovalRequest(
+            approval_id=f"appr-{task_id[:8]}-test",
+            task_id=task_id,
+            step_id="apply_patch",
+            tool_name="patch",
+            operation="apply",
+            arguments_hash="test-hash",
+            arguments_summary={"files": ["main.py"]},
+            risk_level=RiskLevel.HIGH,
+            reason="Test approval",
+        )
+    )
+
+
+def test_resume_approval_failed_result_stays_failed_without_set_final_response(monkeypatch):
+    from backend.app.models.task import TaskRequest, TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    task = TaskService.create_task(TaskRequest(instruction="Fix failing build"))
+    TaskService.update_task_status(task.task_id, TaskStatus.WAITING_APPROVAL)
+    _seed_coding_approval(task.task_id)
+
+    class _FailedGraph:
+        def invoke(self, cmd, config=None):
+            return {
+                "task_id": task.task_id,
+                "final_status": "FAILED",
+                "error": "Patch verification failed: 2 tests failing",
+                "final_response": "Verification failed",
+            }
+
+    final_response_calls = []
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _FailedGraph())
+    monkeypatch.setattr(
+        TaskService,
+        "set_final_response",
+        lambda tid, resp: final_response_calls.append((tid, resp)),
+    )
+
+    result = CodingService.resume_approval(task.task_id, approved=True)
+
+    assert final_response_calls == []
+    assert result.status == TaskStatus.FAILED
+    assert result.error == "Patch verification failed: 2 tests failing"
+    assert result.final_response is None
+
+
+def test_resume_approval_failed_result_uses_final_response_as_error_detail_when_error_missing(monkeypatch):
+    from backend.app.models.task import TaskRequest, TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    task = TaskService.create_task(TaskRequest(instruction="Fix failing build without error key"))
+    TaskService.update_task_status(task.task_id, TaskStatus.WAITING_APPROVAL)
+    _seed_coding_approval(task.task_id)
+
+    class _FailedGraphNoError:
+        def invoke(self, cmd, config=None):
+            return {
+                "task_id": task.task_id,
+                "final_status": "FAILED",
+                "final_response": "Approval rejected by reviewer",
+            }
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _FailedGraphNoError())
+
+    result = CodingService.resume_approval(task.task_id, approved=False)
+
+    assert result.status == TaskStatus.FAILED
+    assert result.error == "Approval rejected by reviewer"
+
+
+def test_resume_approval_completed_result_persists_completed_and_response(monkeypatch):
+    from backend.app.models.task import TaskRequest, TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    task = TaskService.create_task(TaskRequest(instruction="Fix calculator addition"))
+    TaskService.update_task_status(task.task_id, TaskStatus.WAITING_APPROVAL)
+    _seed_coding_approval(task.task_id)
+
+    class _CompletedGraph:
+        def invoke(self, cmd, config=None):
+            return {
+                "task_id": task.task_id,
+                "final_status": "COMPLETED",
+                "final_response": "All tests passed.",
+            }
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _CompletedGraph())
+
+    result = CodingService.resume_approval(task.task_id, approved=True)
+
+    assert result.status == TaskStatus.COMPLETED
+    assert result.final_response == "All tests passed."
+    assert result.completed_at is not None
+
+
+@pytest.mark.parametrize("terminal_status", ["COMPLETED", "FAILED", "CANCELLED"])
+def test_resume_approval_does_not_overwrite_existing_terminal_task(monkeypatch, terminal_status):
+    from backend.app.models.task import TaskRequest, TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    status_enum = TaskStatus(terminal_status)
+    task = TaskService.create_task(TaskRequest(instruction=f"Already {terminal_status}"))
+    if status_enum == TaskStatus.COMPLETED:
+        TaskService.set_final_response(task.task_id, "Original success")
+    elif status_enum == TaskStatus.FAILED:
+        TaskService.set_error(task.task_id, "Original failure")
+    else:
+        TaskService.update_task_status(task.task_id, status_enum)
+
+    invoke_calls = []
+
+    class _LateGraph:
+        def invoke(self, cmd, config=None):
+            invoke_calls.append(True)
+            return {
+                "task_id": task.task_id,
+                "final_status": "FAILED" if status_enum == TaskStatus.COMPLETED else "COMPLETED",
+                "final_response": "Late overwrite",
+            }
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _LateGraph())
+
+    result = CodingService.resume_approval(task.task_id, approved=True)
+
+    assert invoke_calls == []
+    assert result.status == status_enum
+    if status_enum == TaskStatus.COMPLETED:
+        assert result.final_response == "Original success"
+    elif status_enum == TaskStatus.FAILED:
+        assert result.error == "Original failure"
+
+
+def test_resume_approval_does_not_overwrite_task_cancelled_during_graph_invoke(monkeypatch):
+    from backend.app.models.task import TaskRequest, TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    task = TaskService.create_task(TaskRequest(instruction="Cancelled mid-resume"))
+    TaskService.update_task_status(task.task_id, TaskStatus.WAITING_APPROVAL)
+    _seed_coding_approval(task.task_id)
+
+    class _CancelledMidInvokeGraph:
+        def invoke(self, cmd, config=None):
+            TaskService.update_task_status(task.task_id, TaskStatus.CANCELLED)
+            return {
+                "task_id": task.task_id,
+                "final_status": "COMPLETED",
+                "final_response": "Should not overwrite CANCELLED",
+            }
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _CancelledMidInvokeGraph())
+
+    result = CodingService.resume_approval(task.task_id, approved=True)
+
+    assert result.status == TaskStatus.CANCELLED
+    assert result.final_response is None
+
+
+def test_start_coding_task_completed_result_persists_completed_and_response(monkeypatch):
+    from backend.app.models.task import TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+
+    class _FakeSnap:
+        next = ()
+        values = {}
+
+    class _CompletedGraph:
+        def invoke(self, state, config=None):
+            return {
+                "task_id": state["task_id"],
+                "final_status": "COMPLETED",
+                "final_response": "Implementation verified.",
+            }
+
+        def get_state(self, config):
+            return _FakeSnap()
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _CompletedGraph())
+
+    result = CodingService.start_coding_task(instruction="Add helper function", sync=True)
+
+    assert result.status == TaskStatus.COMPLETED
+    assert result.final_response == "Implementation verified."
+    assert result.completed_at is not None
+
+
+def test_start_coding_task_failed_result_stays_failed_without_set_final_response(monkeypatch):
+    from backend.app.models.task import TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    class _FakeSnap:
+        next = ()
+        values = {}
+
+    class _FailedGraph:
+        def invoke(self, state, config=None):
+            return {
+                "task_id": state["task_id"],
+                "final_status": "FAILED",
+                "error": "Test suite failed: 1 assertion error",
+                "final_response": "Tests failed after patch.",
+            }
+
+        def get_state(self, config):
+            return _FakeSnap()
+
+    final_response_calls = []
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _FailedGraph())
+    monkeypatch.setattr(
+        TaskService,
+        "set_final_response",
+        lambda tid, resp: final_response_calls.append((tid, resp)),
+    )
+
+    result = CodingService.start_coding_task(instruction="Fix failing tests", sync=True)
+
+    assert final_response_calls == []
+    assert result.status == TaskStatus.FAILED
+    assert result.error == "Test suite failed: 1 assertion error"
+    assert result.final_response is None
+
+
+def test_start_coding_task_failed_result_uses_final_response_when_error_missing(monkeypatch):
+    from backend.app.models.task import TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+
+    class _FakeSnap:
+        next = ()
+        values = {}
+
+    class _FailedGraphNoError:
+        def invoke(self, state, config=None):
+            return {
+                "task_id": state["task_id"],
+                "final_status": "FAILED",
+                "final_response": "Verification could not complete",
+            }
+
+        def get_state(self, config):
+            return _FakeSnap()
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _FailedGraphNoError())
+
+    result = CodingService.start_coding_task(instruction="Fix bug without error key", sync=True)
+
+    assert result.status == TaskStatus.FAILED
+    assert result.error == "Verification could not complete"
+    assert result.final_response is None
+
+
+@pytest.mark.parametrize("terminal_status", ["COMPLETED", "FAILED", "CANCELLED"])
+def test_start_coding_task_late_completion_does_not_overwrite_terminal_task(monkeypatch, terminal_status):
+    from backend.app.models.task import TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    status_enum = TaskStatus(terminal_status)
+
+    class _FakeSnap:
+        next = ()
+        values = {}
+
+    class _TerminalMidInvokeGraph:
+        def invoke(self, state, config=None):
+            tid = state["task_id"]
+            if status_enum == TaskStatus.COMPLETED:
+                TaskService.set_final_response(tid, "Original success")
+            elif status_enum == TaskStatus.FAILED:
+                TaskService.set_error(tid, "Original failure")
+            else:
+                TaskService.update_task_status(tid, TaskStatus.CANCELLED)
+            return {
+                "task_id": tid,
+                "final_status": "FAILED" if status_enum == TaskStatus.COMPLETED else "COMPLETED",
+                "final_response": "Late overwrite",
+            }
+
+        def get_state(self, config):
+            return _FakeSnap()
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _TerminalMidInvokeGraph())
+
+    result = CodingService.start_coding_task(instruction=f"Becomes {terminal_status}", sync=True)
+
+    assert result.status == status_enum
+    if status_enum == TaskStatus.COMPLETED:
+        assert result.final_response == "Original success"
+    elif status_enum == TaskStatus.FAILED:
+        assert result.error == "Original failure"
+    else:
+        assert result.final_response is None
+
+
+def test_start_coding_task_exception_preserves_terminal_state_and_fails_active(monkeypatch):
+    from backend.app.models.task import TaskStatus
+    from backend.app.services import coding_service as coding_service_mod
+    from backend.app.services.coding_service import CodingService
+    from backend.app.services.task_service import TaskService
+
+    class _RaiseAfterCancelGraph:
+        def invoke(self, state, config=None):
+            TaskService.update_task_status(state["task_id"], TaskStatus.CANCELLED)
+            raise RuntimeError("boom after cancel")
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _RaiseAfterCancelGraph())
+    cancelled = CodingService.start_coding_task(instruction="Cancel then raise", sync=True)
+    assert cancelled.status == TaskStatus.CANCELLED
+    assert cancelled.error is None
+
+    class _RaiseActiveGraph:
+        def invoke(self, state, config=None):
+            raise RuntimeError("boom while active")
+
+    monkeypatch.setattr(coding_service_mod, "get_coding_graph", lambda: _RaiseActiveGraph())
+    failed = CodingService.start_coding_task(instruction="Active raise", sync=True)
+    assert failed.status == TaskStatus.FAILED
+    assert failed.error == "boom while active"
+

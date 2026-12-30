@@ -228,19 +228,29 @@ class TaskQueue:
                 return None
 
             eligible.sort(key=lambda item: (item[0], item[1]))
-            chosen_qid = eligible[0][2]
+            eligible_statuses = (QueueStatus.QUEUED, QueueStatus.RECOVERY_REQUIRED)
 
-            chosen_entry = session.query(QueueEntryModel).filter_by(queue_id=chosen_qid).first()
-            if not chosen_entry:
-                return None
+            for _, _, chosen_qid in eligible:
+                values: Dict[Any, Any] = {
+                    QueueEntryModel.status: QueueStatus.DISPATCHED,
+                    QueueEntryModel.dispatched_at: now,
+                }
+                if assigned_worker_id:
+                    values[QueueEntryModel.assigned_worker_id] = assigned_worker_id
+                updated = (
+                    session.query(QueueEntryModel)
+                    .filter(
+                        QueueEntryModel.queue_id == chosen_qid,
+                        QueueEntryModel.status.in_(eligible_statuses),
+                    )
+                    .update(values, synchronize_session=False)
+                )
+                session.commit()
+                if updated == 1:
+                    chosen_entry = session.query(QueueEntryModel).filter_by(queue_id=chosen_qid).first()
+                    return _to_entry_dto(chosen_entry) if chosen_entry else None
 
-            chosen_entry.status = QueueStatus.DISPATCHED
-            chosen_entry.dispatched_at = now
-            if assigned_worker_id:
-                chosen_entry.assigned_worker_id = assigned_worker_id
-            session.commit()
-            session.refresh(chosen_entry)
-            return _to_entry_dto(chosen_entry)
+            return None
 
     @classmethod
     @with_db_retry(max_retries=3)
@@ -259,18 +269,29 @@ class TaskQueue:
         worker_id: Optional[str] = None,
         fencing_token: Optional[int] = None,
     ) -> bool:
-        """Update queue status for a task."""
+        """Update queue status for a task, enforcing active lease fencing when fencing_token is provided."""
         with get_db_session() as session:
-            entry = session.query(QueueEntryModel).filter_by(task_id=task_id).first()
-            if not entry:
-                return False
-            entry.status = status
+            values: Dict[Any, Any] = {QueueEntryModel.status: status}
             if worker_id is not None:
-                entry.assigned_worker_id = worker_id
+                values[QueueEntryModel.assigned_worker_id] = worker_id
+
+            query = session.query(QueueEntryModel).filter(QueueEntryModel.task_id == task_id)
             if fencing_token is not None:
-                entry.current_fencing_token = fencing_token
+                if (
+                    not worker_id
+                    or not isinstance(fencing_token, int)
+                    or isinstance(fencing_token, bool)
+                    or fencing_token <= 0
+                ):
+                    return False
+                from backend.app.services.task_lease import TaskLeaseService
+                query = query.filter(
+                    QueueEntryModel.current_fencing_token == fencing_token,
+                    TaskLeaseService.active_lease_exists_clause(task_id, fencing_token, worker_id=worker_id),
+                )
+            updated = query.update(values, synchronize_session=False)
             session.commit()
-            return True
+            return updated == 1
 
     @classmethod
     @with_db_retry(max_retries=3)
@@ -281,17 +302,37 @@ class TaskQueue:
             if not entry:
                 return False
 
-            entry.retry_count += 1
-            if entry.retry_count > entry.retry_limit:
+            next_retry = entry.retry_count + 1
+            if next_retry > entry.retry_limit:
+                # Lock/update tasks before mutating QueueEntryModel so autoflush
+                # never emits UPDATE task_queue before UPDATE tasks (matches acquire_lease order).
+                terminal_statuses = (
+                    TaskStatus.COMPLETED.value,
+                    TaskStatus.FAILED.value,
+                    TaskStatus.CANCELLED.value,
+                )
+                session.query(TaskModel).filter(
+                    TaskModel.task_id == task_id,
+                    ~TaskModel.status.in_(terminal_statuses),
+                ).update(
+                    {
+                        TaskModel.status: TaskStatus.FAILED.value,
+                        TaskModel.error: f"Retry limit exceeded ({next_retry}/{entry.retry_limit}): {reason}",
+                        TaskModel.completed_at: datetime.datetime.now(datetime.timezone.utc),
+                    },
+                    synchronize_session=False,
+                )
+                entry.retry_count = next_retry
                 entry.status = QueueStatus.FAILED
                 session.commit()
                 EventService.record_event(
                     task_id=task_id,
                     event_type="TASK_RETRY_LIMIT_EXCEEDED",
-                    payload={"retry_count": entry.retry_count, "limit": entry.retry_limit, "reason": reason},
+                    payload={"retry_count": next_retry, "limit": entry.retry_limit, "reason": reason},
                 )
                 return False
 
+            entry.retry_count = next_retry
             entry.status = QueueStatus.QUEUED
             entry.assigned_worker_id = None
             entry.dispatched_at = None
@@ -300,7 +341,7 @@ class TaskQueue:
             EventService.record_event(
                 task_id=task_id,
                 event_type="TASK_REQUEUED",
-                payload={"retry_count": entry.retry_count, "reason": reason},
+                payload={"retry_count": next_retry, "reason": reason},
             )
             return True
 

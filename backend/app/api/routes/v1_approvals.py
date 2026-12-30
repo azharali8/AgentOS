@@ -57,15 +57,20 @@ def resolve_approval_v1(
             detail=f"Approval already resolved with status: {record.status}",
         )
 
-    # Resolve approval in ApprovalManager
+    # Atomically claim and persist the approval decision before resuming.
     resolution_status = ApprovalStatus.APPROVED if req.approved else ApprovalStatus.REJECTED
-    ApprovalManager.resolve_approval(approval_id, resolution_status, resolved_by=user.user_id)
-
-    # Resume the multi-agent graph
-    MultiAgentService.resume_approval(
+    won = ApprovalManager.resolve_approval(
+        approval_id,
+        resolution_status,
+        reason=req.reason or "",
+        resolved_by=user.user_id,
         task_id=record.task_id,
-        approved=req.approved,
     )
+    if not won:
+        raise HTTPException(
+            status_code=409,
+            detail="Approval already resolved",
+        )
 
     EventService.record_event(
         task_id=record.task_id,
@@ -76,6 +81,16 @@ def resolve_approval_v1(
             "resolved_by": user.user_id,
             "reason": req.reason,
         }
+    )
+
+    # Resume the multi-agent graph only for the winning resolver.
+    MultiAgentService.resume_approval(
+        task_id=record.task_id,
+        approved=req.approved,
+        approval_id=approval_id,
+        resolved_by=user.user_id,
+        reason=req.reason or "",
+        already_resolved=True,
     )
 
     return {

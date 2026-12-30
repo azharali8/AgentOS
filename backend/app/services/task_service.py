@@ -2,13 +2,34 @@ from __future__ import annotations
 import uuid
 import datetime
 from typing import Any, Dict, Optional, List
+from sqlalchemy.exc import IntegrityError
 
 from backend.app.models.task import TaskRequest, TaskResult, TaskStatus
 from backend.app.db.database import get_db_session
 from backend.app.db.models import TaskModel
 from backend.app.db.repositories.task_repository import TaskRepository
 
+# Deliberate application-level limit to keep indexed values comfortably below
+# PostgreSQL's B-tree index entry size limit (~2,704 bytes on an 8 KiB page).
+MAX_IDEMPOTENCY_KEY_BYTES = 512
+
+
 class TaskService:
+    @staticmethod
+    def validate_idempotency_key(idempotency_key: Optional[str]) -> Optional[str]:
+        """Validate and preserve exact idempotency key semantics.
+
+        Returns ``None`` for ``None`` or ``""``. Non-empty strings (including
+        whitespace-only keys) are preserved verbatim and must fit within
+        ``MAX_IDEMPOTENCY_KEY_BYTES`` UTF-8 bytes.
+        """
+        if not idempotency_key:
+            return None
+        if len(idempotency_key.encode("utf-8")) > MAX_IDEMPOTENCY_KEY_BYTES:
+            raise ValueError(
+                f"Idempotency key must not exceed {MAX_IDEMPOTENCY_KEY_BYTES} UTF-8 bytes"
+            )
+        return idempotency_key
     @classmethod
     def _to_result(cls, task_model: TaskModel) -> TaskResult:
         return TaskResult(
@@ -30,6 +51,21 @@ class TaskService:
         )
 
     @classmethod
+    def _find_by_idempotency_key(cls, session, key: str) -> Optional[TaskModel]:
+        existing = session.query(TaskModel).filter_by(idempotency_key=key).first()
+        if existing is not None:
+            return existing
+        # Transition fallback for metadata-only rows created before Stage 2 backfill.
+        all_tasks = session.query(TaskModel).filter(
+            TaskModel.idempotency_key.is_(None),
+            TaskModel.task_metadata.is_not(None),
+        ).all()
+        return next(
+            (t for t in all_tasks if (t.task_metadata or {}).get("idempotency_key") == key),
+            None,
+        )
+
+    @classmethod
     def create_task_with_status(
         cls,
         request: TaskRequest,
@@ -39,19 +75,17 @@ class TaskService:
 
         Returns ``(task_result, created)`` where ``created`` is ``True`` only
         when this invocation inserted the new ``TaskModel`` row.
+
+        Empty strings and ``None`` are stored as SQL ``NULL`` (multiple NULLs
+        are distinct in both SQLite and PostgreSQL unique indexes). Non-empty
+        keys, including whitespace-only strings, are preserved verbatim.
         """
         task_id = str(uuid.uuid4())
+        key = cls.validate_idempotency_key(idempotency_key)
 
         with get_db_session() as session:
-            repo = TaskRepository(session)
-
-            # Idempotency handling using metadata
-            if idempotency_key:
-                all_tasks = session.query(TaskModel).filter(TaskModel.task_metadata.is_not(None)).all()
-                existing = next(
-                    (t for t in all_tasks if (t.task_metadata or {}).get("idempotency_key") == idempotency_key),
-                    None
-                )
+            if key:
+                existing = cls._find_by_idempotency_key(session, key)
                 if existing:
                     if existing.user_request != request.instruction:
                         raise ValueError("Idempotency key mismatch with different request")
@@ -62,10 +96,24 @@ class TaskService:
                 user_request=request.instruction,
                 status=TaskStatus.PENDING.value,
                 thread_id=task_id, # LangGraph thread_id
-                task_metadata={"idempotency_key": idempotency_key} if idempotency_key else {}
+                idempotency_key=key,
+                task_metadata={"idempotency_key": key} if key else {},
             )
-            created = repo.create(task_model)
-            return cls._to_result(created), True
+            try:
+                session.add(task_model)
+                session.commit()
+                session.refresh(task_model)
+                return cls._to_result(task_model), True
+            except IntegrityError:
+                session.rollback()
+                if not key:
+                    raise
+                existing = session.query(TaskModel).filter_by(idempotency_key=key).first()
+                if existing is None:
+                    raise
+                if existing.user_request != request.instruction:
+                    raise ValueError("Idempotency key mismatch with different request")
+                return cls._to_result(existing), False
 
     @classmethod
     def create_task(cls, request: TaskRequest, idempotency_key: Optional[str] = None) -> TaskResult:
@@ -91,14 +139,58 @@ class TaskService:
                     result.approval_id = pending_app.approval_id
             return result
 
+    TERMINAL_STATUSES = (
+        TaskStatus.COMPLETED.value,
+        TaskStatus.FAILED.value,
+        TaskStatus.CANCELLED.value,
+    )
+
     @classmethod
-    def update_task_status(cls, task_id: str, status: TaskStatus) -> None:
+    def _fencing_filters(cls, task_id: str, fencing_token: Optional[int], worker_id: Optional[str]) -> Optional[list]:
+        if fencing_token is None and worker_id is None:
+            return []
+        if (
+            fencing_token is None
+            or not worker_id
+            or not isinstance(fencing_token, int)
+            or isinstance(fencing_token, bool)
+            or fencing_token <= 0
+        ):
+            return None
+        from sqlalchemy import exists
+        from backend.app.db.models import QueueEntryModel
+        from backend.app.services.task_lease import TaskLeaseService
+        return [
+            exists().where(
+                QueueEntryModel.task_id == task_id,
+                QueueEntryModel.current_fencing_token == fencing_token,
+            ),
+            TaskLeaseService.active_lease_exists_clause(task_id, fencing_token, worker_id=worker_id),
+        ]
+
+    @classmethod
+    def update_task_status(
+        cls,
+        task_id: str,
+        status: TaskStatus,
+        fencing_token: Optional[int] = None,
+        worker_id: Optional[str] = None,
+    ) -> bool:
+        fence = cls._fencing_filters(task_id, fencing_token, worker_id)
+        if fence is None:
+            return False
         with get_db_session() as session:
-            repo = TaskRepository(session)
-            task = repo.get_by_id(task_id)
-            if task:
-                task.status = status.value
-                repo.update(task)
+            updated = (
+                session.query(TaskModel)
+                .filter(
+                    TaskModel.task_id == task_id,
+                    ~TaskModel.status.in_(cls.TERMINAL_STATUSES),
+                    *fence,
+                )
+                .update({TaskModel.status: status.value}, synchronize_session=False)
+            )
+            session.commit()
+            return updated == 1
 
     @classmethod
     def set_pending_approval(cls, task_id: str, approval_id: str) -> None:
@@ -110,26 +202,66 @@ class TaskService:
                 repo.update(task)
 
     @classmethod
-    def set_final_response(cls, task_id: str, response: str) -> None:
+    def set_final_response(
+        cls,
+        task_id: str,
+        response: str,
+        fencing_token: Optional[int] = None,
+        worker_id: Optional[str] = None,
+    ) -> bool:
+        fence = cls._fencing_filters(task_id, fencing_token, worker_id)
+        if fence is None:
+            return False
         with get_db_session() as session:
-            repo = TaskRepository(session)
-            task = repo.get_by_id(task_id)
-            if task:
-                task.final_response = response
-                task.status = TaskStatus.COMPLETED.value
-                task.completed_at = datetime.datetime.now(datetime.timezone.utc)
-                repo.update(task)
+            updated = (
+                session.query(TaskModel)
+                .filter(
+                    TaskModel.task_id == task_id,
+                    ~TaskModel.status.in_(cls.TERMINAL_STATUSES),
+                    *fence,
+                )
+                .update(
+                    {
+                        TaskModel.final_response: response,
+                        TaskModel.status: TaskStatus.COMPLETED.value,
+                        TaskModel.completed_at: datetime.datetime.now(datetime.timezone.utc),
+                    },
+                    synchronize_session=False,
+                )
+            )
+            session.commit()
+            return updated == 1
 
     @classmethod
-    def set_error(cls, task_id: str, error: str) -> None:
+    def set_error(
+        cls,
+        task_id: str,
+        error: str,
+        fencing_token: Optional[int] = None,
+        worker_id: Optional[str] = None,
+    ) -> bool:
+        fence = cls._fencing_filters(task_id, fencing_token, worker_id)
+        if fence is None:
+            return False
         with get_db_session() as session:
-            repo = TaskRepository(session)
-            task = repo.get_by_id(task_id)
-            if task:
-                task.error = error
-                task.status = TaskStatus.FAILED.value
-                task.completed_at = datetime.datetime.now(datetime.timezone.utc)
-                repo.update(task)
+            updated = (
+                session.query(TaskModel)
+                .filter(
+                    TaskModel.task_id == task_id,
+                    ~TaskModel.status.in_(cls.TERMINAL_STATUSES),
+                    *fence,
+                )
+                .update(
+                    {
+                        TaskModel.error: error,
+                        TaskModel.status: TaskStatus.FAILED.value,
+                        TaskModel.completed_at: datetime.datetime.now(datetime.timezone.utc),
+                    },
+                    synchronize_session=False,
+                )
+            )
+            session.commit()
+            return updated == 1
 
     @classmethod
     def cancel_task(cls, task_id: str) -> bool:

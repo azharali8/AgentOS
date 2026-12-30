@@ -131,8 +131,9 @@ async def test_voice_driven_engineering_e2e(tmp_path: Path, monkeypatch):
 
         # 7. Run real test execution against generated files
         import subprocess
+        import sys
         result = subprocess.run(
-            ["python", "-m", "pytest", str(test_file), "-v"],
+            [sys.executable, "-m", "pytest", str(test_file), "-v"],
             cwd=str(test_workspace),
             capture_output=True,
             text=True,
@@ -142,12 +143,11 @@ async def test_voice_driven_engineering_e2e(tmp_path: Path, monkeypatch):
         assert result.returncode == 0, f"Real pytest execution failed: {result.stdout}\n{result.stderr}"
         assert "2 passed" in result.stdout
 
-        # 8. Mark Task Completed with real summary
-        TaskService.update_task_status(task_id, TaskStatus.COMPLETED)
-        TaskService.set_final_response(
+        # 8. Mark Task Completed with real summary atomically
+        assert TaskService.set_final_response(
             task_id,
             "FastAPI URL shortener created with health check and redirection endpoints. 2 unit tests passed.",
-        )
+        ) is True
 
         final_task = TaskService.get_task(task_id)
         assert final_task.status == TaskStatus.COMPLETED

@@ -197,4 +197,14 @@ def resolve_approval(
 ) -> TaskResult:
     TaskAccessService.require_task_access(task_id, user)
     approved = res.approved if res is not None else True
-    return MultiAgentService.resume_approval(task_id=task_id, approved=approved)
+    try:
+        result = MultiAgentService.resume_approval(
+            task_id=task_id,
+            approved=approved,
+            resolved_by=user.user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not result:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return result

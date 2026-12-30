@@ -263,7 +263,7 @@ def test_developer_owner_can_resolve_own_multi_agent_approval(two_users_with_pro
     monkeypatch.setattr(
         MultiAgentService,
         "resume_approval",
-        lambda task_id, approved=True: resumed.append((task_id, approved)) or task,
+        lambda task_id, approved=True, **kwargs: resumed.append((task_id, approved)) or task,
     )
 
     client_a = _as_user(ctx["user_a"], UserRole.DEVELOPER)
@@ -334,3 +334,184 @@ def test_unscoped_service_caller_without_ownership_args_remains_compatible(monke
     task = MultiAgentService.start_task("Direct unscoped service call", sync=True)
     assert task is not None
     assert task.status.value == "COMPLETED"
+
+
+def test_interleaved_unscoped_idempotency_insert_cannot_be_claimed(two_users_with_projects, monkeypatch):
+    """Simulate another invocation inserting an unscoped task after any pre-check."""
+    ctx = two_users_with_projects
+    idem_key = f"race-idem-{uuid4().hex[:8]}"
+    instruction = "Interleaved unscoped task"
+
+    # Pre-existing unscoped task that must NOT be claimed or errored.
+    existing = TaskService.create_task(TaskRequest(instruction=instruction), idempotency_key=idem_key)
+
+    attach_called = []
+    set_error_called = []
+    graph_called = []
+
+    monkeypatch.setattr(ProjectService, "attach_task", lambda *a, **kw: attach_called.append((a, kw)))
+    monkeypatch.setattr(TaskService, "set_error", lambda tid, err: set_error_called.append((tid, err)))
+    monkeypatch.setattr(multi_agent_service_mod, "get_multi_agent_graph", lambda: graph_called.append(True))
+
+    # Simulate the new single-session contract returning (existing, created=False)
+    monkeypatch.setattr(
+        TaskService,
+        "create_task_with_status",
+        lambda req, idempotency_key=None: (existing, False),
+    )
+    # Also simulate create_task returning existing (for pre-fix red check)
+    monkeypatch.setattr(
+        TaskService,
+        "create_task",
+        lambda req, idempotency_key=None: existing,
+    )
+    # Make any separate pre-check query see no rows (reproducing the TOCTOU window)
+    from backend.app.db import database as db_mod
+    real_get_db_session = db_mod.get_db_session
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _empty_precheck_session():
+        with real_get_db_session() as db:
+            class _EmptyQuery:
+                def filter(self, *a, **kw):
+                    return self
+
+                def all(self):
+                    return []
+
+            orig_query = db.query
+            db.query = lambda model: _EmptyQuery() if model.__name__ == "TaskModel" else orig_query(model)
+            yield db
+
+    monkeypatch.setattr(db_mod, "get_db_session", _empty_precheck_session)
+
+    with pytest.raises(ValueError, match="existing unscoped task"):
+        MultiAgentService.start_task(
+            instruction,
+            idempotency_key=idem_key,
+            sync=False,
+            project_id=ctx["proj_a"]["project_id"],
+            owner_id=ctx["user_a"],
+        )
+
+    assert attach_called == []
+    assert set_error_called == []
+    assert graph_called == []
+
+
+def test_foreign_owner_and_conflicting_project_collisions_do_not_error_or_attach(
+    two_users_with_projects, tmp_path, monkeypatch
+):
+    ctx = two_users_with_projects
+    ws_a2 = tmp_path / "ws_a2"
+    ws_a2.mkdir()
+    monkeypatch.setattr(settings, "WORKSPACE_ROOT", str(ws_a2))
+    proj_a2 = ProjectService.register(ws_a2, "MA Project A2", ctx["user_a"])
+
+    idem_key = f"collide-idem-{uuid4().hex[:8]}"
+    instruction = "Owned task for collision test"
+    monkeypatch.setattr(settings, "WORKSPACE_ROOT", ctx["proj_a"]["workspace_path"])
+    existing = TaskService.create_task(TaskRequest(instruction=instruction), idempotency_key=idem_key)
+    ProjectService.attach_task(existing.task_id, ctx["proj_a"]["project_id"], None, ctx["user_a"], instruction)
+
+    attach_called = []
+    set_error_called = []
+    graph_called = []
+    monkeypatch.setattr(ProjectService, "attach_task", lambda *a, **kw: attach_called.append((a, kw)))
+    monkeypatch.setattr(TaskService, "set_error", lambda tid, err: set_error_called.append((tid, err)))
+    monkeypatch.setattr(multi_agent_service_mod, "get_multi_agent_graph", lambda: graph_called.append(True))
+
+    # Foreign owner collision
+    monkeypatch.setattr(settings, "WORKSPACE_ROOT", ctx["proj_b"]["workspace_path"])
+    with pytest.raises(Exception):
+        MultiAgentService.start_task(
+            instruction,
+            idempotency_key=idem_key,
+            sync=False,
+            project_id=ctx["proj_b"]["project_id"],
+            owner_id=ctx["user_b"],
+        )
+
+    # Same owner, conflicting project collision
+    monkeypatch.setattr(settings, "WORKSPACE_ROOT", ctx["proj_a"]["workspace_path"])
+    with pytest.raises(ValueError, match="different project"):
+        MultiAgentService.start_task(
+            instruction,
+            idempotency_key=idem_key,
+            sync=False,
+            project_id=proj_a2["project_id"],
+            owner_id=ctx["user_a"],
+        )
+
+    assert attach_called == []
+    assert set_error_called == []
+    assert graph_called == []
+
+
+def test_explicit_task_id_same_scope_does_not_duplicate_attach(two_users_with_projects, monkeypatch):
+    ctx = two_users_with_projects
+    instruction = "Explicit same-scope task"
+    monkeypatch.setattr(settings, "WORKSPACE_ROOT", ctx["proj_a"]["workspace_path"])
+    existing = TaskService.create_task(TaskRequest(instruction=instruction))
+    ProjectService.attach_task(existing.task_id, ctx["proj_a"]["project_id"], None, ctx["user_a"], instruction)
+
+    attach_called = []
+    monkeypatch.setattr(ProjectService, "attach_task", lambda *a, **kw: attach_called.append((a, kw)))
+
+    class _FakeGraph:
+        def invoke(self, state, config=None):
+            return {
+                "task_id": state["task_id"],
+                "user_instruction": state["user_instruction"],
+                "status": "COMPLETED",
+                "final_response": "ok",
+            }
+
+        def get_state(self, config):
+            return _FakeSnap()
+
+    monkeypatch.setattr(multi_agent_service_mod, "get_multi_agent_graph", lambda: _FakeGraph())
+
+    result = MultiAgentService.start_task(
+        instruction,
+        task_id=existing.task_id,
+        sync=True,
+        project_id=ctx["proj_a"]["project_id"],
+        owner_id=ctx["user_a"],
+    )
+    assert result.task_id == existing.task_id
+    assert result.status.value == "COMPLETED"
+    assert attach_called == []
+
+
+def test_attach_failure_marks_only_newly_created_task_errored(two_users_with_projects, monkeypatch):
+    ctx = two_users_with_projects
+    set_error_called = []
+    graph_called = []
+    real_set_error = TaskService.set_error
+
+    monkeypatch.setattr(
+        ProjectService,
+        "attach_task",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("attach failure")),
+    )
+    monkeypatch.setattr(
+        TaskService,
+        "set_error",
+        lambda tid, err: set_error_called.append((tid, err)) or real_set_error(tid, err),
+    )
+    monkeypatch.setattr(multi_agent_service_mod, "get_multi_agent_graph", lambda: graph_called.append(True))
+
+    with pytest.raises(RuntimeError, match="attach failure"):
+        MultiAgentService.start_task(
+            "Fresh task attach fails",
+            sync=False,
+            project_id=ctx["proj_a"]["project_id"],
+            owner_id=ctx["user_a"],
+        )
+
+    assert len(set_error_called) == 1
+    assert set_error_called[0][0] != ctx["unscoped_task_id"]
+    assert graph_called == []
